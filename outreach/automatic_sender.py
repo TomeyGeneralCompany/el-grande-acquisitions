@@ -247,6 +247,7 @@ def prepare_pending_leads(conn, *, batch_limit: int | None = None,
 def _load_desk_env_into_process() -> None:
     """Sync latest saved settings from desk.env into os.environ for 24/7 autopilot ticks."""
     env_file = Path(os.environ.get("OUTLEAD_ENV_FILE") or (Path.home() / ".config" / "el-grande" / "desk.env"))
+    loaded_file = False
     if env_file.is_file():
         try:
             for line in env_file.read_text(encoding="utf-8", errors="ignore").splitlines():
@@ -255,14 +256,16 @@ def _load_desk_env_into_process() -> None:
                     k = k.strip()
                     if k:
                         os.environ[k] = v.strip()
+            loaded_file = True
         except OSError:
             pass
-    try:
-        import config as _cfg
-        if hasattr(_cfg, "reload_runtime_settings"):
-            _cfg.reload_runtime_settings()
-    except Exception:
-        pass
+    if loaded_file or os.environ.get("EL_GRANDE_EMBEDDED") == "1":
+        try:
+            import config as _cfg
+            if hasattr(_cfg, "reload_runtime_settings"):
+                _cfg.reload_runtime_settings()
+        except Exception:
+            pass
 
 
 def _run_acquisitions_pass() -> None:

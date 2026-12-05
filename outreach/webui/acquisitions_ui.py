@@ -146,7 +146,7 @@ def _render_acquisitions_page(stage_filter: str = "") -> str:
         b_phone = str(d.get("broker_phone") or "").strip()
         step_sent = int(d.get("step_sent") or 0)
         reply_snip = html.escape(str(d.get("reply_snippet") or "")[:240])
-        alerted = bool(d.get("owner_alerted"))
+        alerted = bool(d.get("alerted_at"))
 
         title_link = (
             f'<a href="{html.escape(url)}" target="_blank" rel="noopener" style="color:#fff;font-weight:800;text-decoration:underline">{title}</a>'

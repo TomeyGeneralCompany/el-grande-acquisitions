@@ -79,6 +79,7 @@ CREATE INDEX IF NOT EXISTS idx_acq_deals_msgid ON acquisition_deals(last_message
 
 def connect() -> sqlite3.Connection:
     conn = base_store.connect()
+    conn.row_factory = sqlite3.Row
     conn.executescript(DDL)
     return conn
 
