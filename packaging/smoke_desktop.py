@@ -49,6 +49,7 @@ def main() -> int:
                 "http://127.0.0.1:8765/brand/tomey.png",
                 "http://127.0.0.1:5050/prospects",
                 "http://127.0.0.1:5050/dialer",
+                "http://127.0.0.1:5050/acquisitions",
                 "http://127.0.0.1:5050/brand/logo.png",
             ):
                 with urllib.request.urlopen(url, timeout=10) as resp:

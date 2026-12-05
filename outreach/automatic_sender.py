@@ -244,11 +244,47 @@ def prepare_pending_leads(conn, *, batch_limit: int | None = None,
     return counts
 
 
-def main() -> int:
-    if os.environ.get("EL_GRANDE_EMBEDDED") == "1":
+def _load_desk_env_into_process() -> None:
+    """Sync latest saved settings from desk.env into os.environ for 24/7 autopilot ticks."""
+    env_file = Path(os.environ.get("OUTLEAD_ENV_FILE") or (Path.home() / ".config" / "el-grande" / "desk.env"))
+    if env_file.is_file():
+        try:
+            for line in env_file.read_text(encoding="utf-8", errors="ignore").splitlines():
+                if "=" in line and not line.lstrip().startswith("#"):
+                    k, v = line.split("=", 1)
+                    k = k.strip()
+                    if k:
+                        os.environ[k] = v.strip()
+        except OSError:
+            pass
+    try:
         import config as _cfg
         if hasattr(_cfg, "reload_runtime_settings"):
             _cfg.reload_runtime_settings()
+    except Exception:
+        pass
+
+
+def _run_acquisitions_pass() -> None:
+    """Run 24/7 seller-financing acquisition autopilot if enabled (independent of local outreach)."""
+    if os.environ.get("ACQ_AUTOPILOT_ENABLED", "0").strip() != "1":
+        return
+    acq_lock = OUTLEAD_HOME / "acquisitions-autopilot.lock"
+    with _run_lock(acq_lock) as locked:
+        if not locked:
+            log.info("Another acquisition autopilot pass is already running; skipping overlap.")
+            return
+        try:
+            from acquisitions import autopilot as acq_autopilot
+            res = acq_autopilot.run_tick()
+            log.info("24/7 Acquisition Autopilot pass complete: %s", res)
+        except Exception:
+            log.exception("24/7 Acquisition Autopilot pass failed unexpectedly")
+
+
+def main() -> int:
+    _load_desk_env_into_process()
+    _run_acquisitions_pass()
     if os.environ.get("OUTREACH_AUTOSEND_ENABLED", "0") != "1":
         log.info("Automatic email sending is paused in El Grande settings.")
         return 0

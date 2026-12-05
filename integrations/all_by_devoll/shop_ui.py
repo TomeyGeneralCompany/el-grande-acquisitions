@@ -398,6 +398,7 @@ def page_shell(content):
 <a href="/bank#cash-count">▣ &nbsp;Safe Count</a>
 <a href="http://127.0.0.1:5050/prospects">◎ &nbsp;Prospects &amp; Outreach</a>
 <a href="http://127.0.0.1:5050/dialer">☎ &nbsp;Power Dialer</a>
+<a href="http://127.0.0.1:5050/acquisitions">★ &nbsp;Acquisitions</a>
 <a href="/reports/accountant">▥ &nbsp;Reports &amp; Tax Export</a>
 <a href="/setup">✦ &nbsp;Setup Wizard</a>
 <a href="/staff">♙ &nbsp;Staff &amp; Roles</a>
@@ -405,7 +406,7 @@ def page_shell(content):
 <a href="/license">⚷ &nbsp;License</a>
 <a href="/settings">⚙ &nbsp;Settings</a>
 </div>
-<div class="sidebar-bottom"><strong>● System status</strong><div>El Grande v0.18.11</div>
+<div class="sidebar-bottom"><strong>● System status</strong><div>El Grande v0.19.0</div>
 <a href="/health">View connection status</a></div>
 </aside>
 <div class="dashboard-workspace">

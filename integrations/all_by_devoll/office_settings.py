@@ -45,7 +45,10 @@ EDITABLE=("ABD_OWNER_REPORT_TO","ABD_IMAP_USER","ABD_IMAP_APP_PASSWORD",
           "PAYPAL_CLIENT_ID","PAYPAL_CLIENT_SECRET","PAYPAL_ENV",
           "EL_GRANDE_AUTO_INVOICE_ENABLED","EL_GRANDE_AUTO_ORDER_ENABLED",
           "EL_GRANDE_AUTO_APPT_REMINDERS","EL_GRANDE_AUTO_OVERDUE_REMINDERS",
-          "EL_GRANDE_AUTO_RECURRING_ENABLED","EL_GRANDE_PUBLIC_BASE_URL")
+          "EL_GRANDE_AUTO_RECURRING_ENABLED","EL_GRANDE_PUBLIC_BASE_URL",
+          "ACQ_AUTOPILOT_ENABLED","ACQ_REGIONS","ACQ_ASSET_FOCUS","ACQ_MAX_PRICE",
+          "ACQ_BROKERAGE_URLS","ACQ_CUSTOM_QUERIES","ACQ_DAILY_SEND_CAP",
+          "ACQ_SCAN_INTERVAL_HOURS","ACQ_ALERT_EMAIL","ACQ_PUSH_URL",)
 TEMPLATE_TEXT_KEYS=frozenset({
     "OUTREACH_WHAT_YOU_SELL","OUTREACH_ANGLE","OUTREACH_REPLY_NOTE",
     "OUTREACH_SERVICES","OUTREACH_TEMPLATE_GREETING","OUTREACH_TEMPLATE_INTRO",
@@ -54,6 +57,7 @@ TEMPLATE_TEXT_KEYS=frozenset({
     "OUTREACH_MODEL_INSTRUCTIONS",
     "OUTREACH_DISCOVERY_QUERIES",
     "EL_GRANDE_SUPPLIER_LINKS",
+    "ACQ_REGIONS","ACQ_BROKERAGE_URLS","ACQ_CUSTOM_QUERIES",
 })
 DEFAULT_OWNER="isaiztomey7@gmail.com"
 DEFAULT_BUSINESS="allbydevoll@gmail.com"
@@ -309,7 +313,7 @@ def save(payload, *, _vault_authorized=False):
             if v and v not in ("0","1"):
                 raise ValueError("POS cash drawer kick must be enabled or disabled")
         if key in TEMPLATE_TEXT_KEYS:
-            sep="; " if key in ("EL_GRANDE_SUPPLIER_LINKS","OUTREACH_DISCOVERY_QUERIES") else (" || " if key in ("OUTREACH_TEMPLATE_INVITATION","OUTREACH_TEMPLATE_INTRO","OUTREACH_TEMPLATE_CLOSING") else " ")
+            sep="; " if key in ("EL_GRANDE_SUPPLIER_LINKS","OUTREACH_DISCOVERY_QUERIES","ACQ_BROKERAGE_URLS","ACQ_CUSTOM_QUERIES") else (" || " if key in ("OUTREACH_TEMPLATE_INVITATION","OUTREACH_TEMPLATE_INTRO","OUTREACH_TEMPLATE_CLOSING") else " ")
             v=re.sub(r"\s*[\r\n]+\s*",sep,v).strip()
             if any(c in v for c in ("'","\"","\\","%")):
                 raise ValueError("Template text cannot contain quotes, backslashes, or percent signs")

@@ -1,0 +1,219 @@
+"""Automated seller-financing acquisition inquiry composer & paced SMTP sender."""
+
+from __future__ import annotations
+
+from datetime import datetime
+import os
+from pathlib import Path
+import re
+import tempfile
+from typing import Any
+
+from acquisitions import store as acq_store
+from config import OUTREACH_IDENTITY
+from core.logbook import get_logger
+from sequencer import mailer
+
+log = get_logger(__name__)
+
+DEFAULT_ACQ_TEMPLATE = """Hi {broker_greeting},
+
+This is {sender_name}, {sender_title} of {company}. We are actively acquiring {asset_label} opportunities{location_phrase} and came across {deal_title}{price_phrase}.
+
+We are specifically interested in structuring an acquisition with seller financing / owner carryback terms{terms_phrase} so the transition is clean, direct, and reliable for the seller.
+
+Could you let me know if the seller is open to seller financing and share the NDA, financial summary (CIM / P&L / rent roll), or preferred next steps? If seller financing is not on the table, a quick "no" is totally fine too so I don't clutter your inbox.
+
+Thank you for your time — hope to hear back soon.
+
+Best regards,
+{sender_name}
+{sender_title}, {company}
+{contact_line}"""
+
+DEFAULT_FOLLOWUP_TEMPLATE = """Hi {broker_greeting},
+
+Just following up on my earlier note regarding {deal_title}. {company} is still actively acquiring {asset_label} deals with seller financing / owner carryback terms, and we can move straight to NDA and paperwork if the seller is open to terms.
+
+Are they open to discussing seller financing, or should I take this one off my list?
+
+Thanks,
+{sender_name}
+{sender_title}, {company}
+{contact_line}"""
+
+
+def template_path() -> Path:
+    """Path to the user-customizable multi-line seller-financing offer template."""
+    env_file = os.environ.get("OUTLEAD_ENV_FILE", "").strip()
+    base = Path(env_file).parent if env_file else (Path.home() / ".config" / "el-grande")
+    return base / "acquisition-template.txt"
+
+
+def load_template() -> str:
+    """Load saved custom seller-financing template, env override, or default."""
+    path = template_path()
+    try:
+        if path.is_file():
+            text = path.read_text(encoding="utf-8").strip()
+            if text:
+                return text
+    except OSError:
+        pass
+    env_tpl = os.environ.get("ACQ_EMAIL_TEMPLATE", "").strip()
+    return env_tpl or DEFAULT_ACQ_TEMPLATE
+
+
+def save_template(text: str) -> Path:
+    """Persist multi-line offer template atomically with strict 0600 permissions."""
+    cleaned = str(text or "").replace("\r\n", "\n").strip()
+    path = template_path()
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    try:
+        os.chmod(path.parent, 0o700)
+    except OSError:
+        pass
+    if not cleaned:
+        if path.exists():
+            path.unlink()
+        return path
+    fd, tmp = tempfile.mkstemp(prefix=".acq-tpl-", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as out:
+            out.write(cleaned + "\n")
+        try:
+            os.chmod(tmp, 0o600)
+        except OSError:
+            pass
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+    return path
+
+
+def compose_inquiry(deal: dict[str, Any], *, step: int = 1) -> tuple[str, str]:
+    """Compose a sharp, direct seller-financing acquisition email for a listing."""
+    sender_name = os.environ.get("OUTREACH_FROM_NAME", "").strip() or OUTREACH_IDENTITY.get("from_name") or "Isaiah Tomey"
+    sender_title = os.environ.get("OUTREACH_TITLE", "").strip() or OUTREACH_IDENTITY.get("title") or "Owner / Managing Member"
+    company = os.environ.get("OUTREACH_BUSINESS_NAME", "").strip() or OUTREACH_IDENTITY.get("business_name") or "Tomey General Company LLC"
+    phone = os.environ.get("OUTREACH_PHONE", "").strip() or OUTREACH_IDENTITY.get("phone") or ""
+    email = os.environ.get("OUTREACH_CONTACT_EMAIL", "").strip() or os.environ.get("SMTP_EMAIL", "").strip() or OUTREACH_IDENTITY.get("email") or ""
+    website = os.environ.get("OUTREACH_WEBSITE", "").strip() or OUTREACH_IDENTITY.get("website") or ""
+
+    contact_parts = [p for p in (phone, email, website) if p]
+    contact_line = " | ".join(contact_parts)
+
+    broker_name = str(deal.get("broker_name") or "").strip()
+    broker_greeting = broker_name if broker_name else "there"
+    asset_label = "commercial / rental real estate" if deal.get("asset_type") == "real_estate" else "business"
+    deal_title = str(deal.get("title") or "your listing").strip()
+    loc = str(deal.get("location") or "").strip()
+    location_phrase = f" in {loc}" if loc else ""
+    price = str(deal.get("asking_price") or "").strip()
+    price_phrase = f" (listed at {price})" if price else ""
+    signals = str(deal.get("financing_signals") or "").strip()
+    terms_phrase = f" (we noted {signals} on the listing)" if signals else ""
+
+    if step <= 1:
+        tpl = load_template()
+        subject = f"Seller-Financing Buyer Inquiry — {deal_title[:72]}"
+    elif step == 2:
+        tpl = DEFAULT_FOLLOWUP_TEMPLATE
+        subject = f"Re: Seller-Financing Buyer Inquiry — {deal_title[:72]}"
+    else:
+        tpl = DEFAULT_FOLLOWUP_TEMPLATE
+        subject = f"Final check-in — Seller financing for {deal_title[:68]}"
+
+    fields = {
+        "broker_greeting": broker_greeting,
+        "sender_name": sender_name,
+        "sender_title": sender_title,
+        "company": company,
+        "asset_label": asset_label,
+        "deal_title": deal_title,
+        "location": loc,
+        "location_phrase": location_phrase,
+        "asking_price": price,
+        "price_phrase": price_phrase,
+        "terms_phrase": terms_phrase,
+        "listing_url": str(deal.get("listing_url") or "").strip(),
+        "contact_line": contact_line,
+    }
+
+    def _safe_replace(match: re.Match) -> str:
+        key = match.group(1)
+        return str(fields.get(key, match.group(0)))
+
+    body = re.sub(r"\{([a-z_]+)\}", _safe_replace, tpl).strip()
+    if deal.get("listing_url") and deal["listing_url"] not in body:
+        body += f"\n\nListing reference: {deal['listing_url']}"
+    body += "\n\n---\nReply NO or UNSUBSCRIBE if seller financing is not available and we will close this inquiry immediately."
+    return subject, body
+
+
+def pursue_due_deals(conn, *, dry_run: bool = False, max_sends: int | None = None) -> dict[str, Any]:
+    """Send paced seller-financing acquisition inquiries for queued/due deals."""
+    started = datetime.now().isoformat(timespec="seconds")
+    daily_cap = int(os.environ.get("ACQ_DAILY_SEND_CAP", "15") or "15")
+    sent_today = acq_store.sent_today_count(conn)
+    remaining = max(0, daily_cap - sent_today)
+    if max_sends is not None:
+        remaining = min(remaining, max(0, int(max_sends)))
+    if remaining <= 0:
+        return {"sent": 0, "skipped_cap": True, "errors": []}
+
+    due = acq_store.deals_due_for_pursuit(conn, limit=remaining, max_steps=3)
+    sent = 0
+    errors: list[str] = []
+    for deal in due:
+        step = int(deal.get("step_sent") or 0) + 1
+        to_addr = str(deal.get("broker_email") or "").strip()
+        if not to_addr:
+            continue
+        subject, body = compose_inquiry(deal, step=step)
+        if dry_run:
+            sent += 1
+            continue
+        try:
+            in_reply_to = str(deal.get("last_message_id") or "").strip() or None
+            result = mailer.send_email(
+                to_addr,
+                subject,
+                body,
+                dry_run=False,
+                in_reply_to=in_reply_to,
+            )
+            if result.status != "sent":
+                err = f"{deal.get('title')}: {result.error or result.status}"
+                errors.append(err)
+                log.warning("Acquisition send not delivered (%s)", err)
+                continue
+            acq_store.record_outbound(
+                conn,
+                int(deal["id"]),
+                step=step,
+                subject=subject,
+                body=body,
+                message_id=result.message_id or "",
+                followup_days=3 if step == 1 else 4,
+            )
+            sent += 1
+            log.info("Sent acquisition inquiry step %d to %s for %r", step, to_addr, deal.get("title"))
+        except Exception as exc:
+            err = f"{deal.get('title')}: {exc}"
+            errors.append(err)
+            log.warning("Acquisition send failed (%s)", err)
+
+    ended = datetime.now().isoformat(timespec="seconds")
+    if sent or errors:
+        acq_store.record_run(
+            conn,
+            kind="pursue",
+            sent_count=sent,
+            outcome="ok" if not errors else "partial",
+            detail="; ".join(errors)[:350],
+            started_at=started,
+            ended_at=ended,
+        )
+    return {"sent": sent, "skipped_cap": False, "errors": errors}

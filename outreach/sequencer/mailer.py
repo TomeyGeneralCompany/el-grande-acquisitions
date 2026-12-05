@@ -30,6 +30,7 @@ _PERMANENT_ERRORS = (smtplib.SMTPRecipientsRefused, smtplib.SMTPSenderRefused)
 class SendResult:
     status: str           # sent | dry_run | retry_later | failed
     error: str | None = None
+    message_id: str | None = None
 
 
 def _credentials() -> tuple[str, str]:
@@ -74,7 +75,8 @@ def _all_by_devoll_logo() -> Path | None:
 
 
 def _build_message(from_email: str, to_email: str, subject: str,
-                   body: str, html_body: str | None = None) -> MIMEMultipart:
+                   body: str, html_body: str | None = None,
+                   in_reply_to: str | None = None) -> MIMEMultipart:
     sender_name = str(os.environ.get("OUTREACH_FROM_NAME") or OUTREACH_IDENTITY.get("from_name") or "").strip()
     outer = MIMEMultipart("related")
     outer["From"] = formataddr((sender_name, from_email)) if sender_name else from_email
@@ -82,6 +84,9 @@ def _build_message(from_email: str, to_email: str, subject: str,
     outer["Subject"] = subject
     outer["Date"] = formatdate(localtime=True)
     outer["Message-ID"] = make_msgid(domain=from_email.split("@", 1)[-1] if "@" in from_email else None)
+    if in_reply_to:
+        outer["In-Reply-To"] = in_reply_to
+        outer["References"] = in_reply_to
 
     alt = MIMEMultipart("alternative")
     alt.attach(MIMEText(body, "plain", "utf-8"))
@@ -104,6 +109,7 @@ def _build_message(from_email: str, to_email: str, subject: str,
 
 def send_email(to_email: str, subject: str, body: str, *,
                dry_run: bool = True, html_body: str | None = None,
+               in_reply_to: str | None = None,
                attempts: int = 2) -> SendResult:
     """Deliver one MIME email over STARTTLS SMTP (or simulate when dry_run=True)."""
     if dry_run:
@@ -116,7 +122,7 @@ def send_email(to_email: str, subject: str, body: str, *,
 
     host = str(os.environ.get("SMTP_HOST") or SMTP.get("host") or "smtp.gmail.com").strip()
     port = int(os.environ.get("SMTP_PORT") or SMTP.get("port") or 587)
-    msg = _build_message(from_email, to_email, subject, body, html_body)
+    msg = _build_message(from_email, to_email, subject, body, html_body, in_reply_to=in_reply_to)
 
     last_err = ""
     for attempt in range(1, max(1, int(attempts)) + 1):
@@ -127,7 +133,7 @@ def send_email(to_email: str, subject: str, body: str, *,
                 client.ehlo()
                 client.login(from_email, password)
                 client.sendmail(from_email, [to_email], msg.as_string())
-            return SendResult(status="sent")
+            return SendResult(status="sent", message_id=str(msg.get("Message-ID") or ""))
         except _PERMANENT_ERRORS as exc:
             return SendResult(status="failed", error=f"Recipient refused: {exc}")
         except smtplib.SMTPAuthenticationError as exc:

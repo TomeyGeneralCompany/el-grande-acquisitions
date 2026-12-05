@@ -1,0 +1,214 @@
+"""End-to-end unit tests for 24/7 Seller-Financing Acquisitions engine & web workspace."""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+from unittest.mock import MagicMock, patch
+
+OUTREACH_DIR = Path(__file__).resolve().parent.parent
+DESK_DIR = OUTREACH_DIR.parent / "integrations" / "all_by_devoll"
+for p in (str(OUTREACH_DIR), str(DESK_DIR)):
+    if p not in sys.path:
+        sys.path.insert(0, p)
+
+
+class AcquisitionsTestCase(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.tmp = Path(self._tmp.name)
+        self._orig_env = dict(os.environ)
+        os.environ["OUTLEAD_HOME"] = str(self.tmp / "outreach")
+        os.environ["OUTLEAD_ENV_FILE"] = str(self.tmp / "cfg" / "desk.env")
+        os.environ["SMTP_EMAIL"] = "buyer@tomeygeneral.example"
+        os.environ["SMTP_APP_PASSWORD"] = "app-pass-1234"
+        os.environ["OUTREACH_FROM_NAME"] = "Isaiah Tomey"
+        os.environ["OUTREACH_BUSINESS_NAME"] = "Tomey General Company LLC"
+        os.environ["ACQ_ALERT_EMAIL"] = "owner@tomeygeneral.example"
+        (self.tmp / "outreach").mkdir(parents=True, exist_ok=True)
+        (self.tmp / "cfg").mkdir(parents=True, exist_ok=True)
+
+        import config
+        config.DB_PATH = self.tmp / "outreach" / "leads.db"
+        from storage import store as base_store
+        base_store.DB_PATH = config.DB_PATH
+        import office_settings
+        self._orig_home_cfg = office_settings.HOME_CONFIG
+        office_settings.HOME_CONFIG = self.tmp / "cfg" / "desk.env"
+
+    def tearDown(self) -> None:
+        import office_settings
+        office_settings.HOME_CONFIG = self._orig_home_cfg
+        os.environ.clear()
+        os.environ.update(self._orig_env)
+        self._tmp.cleanup()
+
+    def test_seller_financing_scoring(self) -> None:
+        from acquisitions import scanner
+        score_hi, sigs_hi = scanner.score_seller_financing(
+            "Profitable Laundromat — Seller Financing Available!",
+            "Owner will carry 20% down on land contract, retiring owner motivated.",
+        )
+        self.assertGreaterEqual(score_hi, 75)
+        self.assertTrue(sigs_hi)
+
+        score_cash, _ = scanner.score_seller_financing(
+            "Retail Strip Mall",
+            "Cash only. No seller financing or terms considered.",
+        )
+        self.assertEqual(score_cash, 0)
+
+    def test_reply_classification_yes_no_info_optout(self) -> None:
+        from acquisitions import notifier
+        self.assertEqual(
+            notifier.classify_reply(
+                "Re: Seller-Financing Buyer Inquiry",
+                "Yes, the seller is open to seller financing with 15% down. Attached is the NDA.",
+            ),
+            "interested",
+        )
+        self.assertEqual(
+            notifier.classify_reply(
+                "Re: Seller-Financing Buyer Inquiry",
+                "Sorry, we're not into that. Cash only.",
+            ),
+            "declined",
+        )
+        self.assertEqual(
+            notifier.classify_reply(
+                "Re: Inquiry",
+                "Please send proof of funds and how much down you can put.",
+            ),
+            "info_requested",
+        )
+        self.assertEqual(
+            notifier.classify_reply(
+                "Re: Inquiry",
+                "Please remove me and do not contact me again.",
+            ),
+            "opt_out",
+        )
+
+    def test_csv_import_compose_pursue_and_alert(self) -> None:
+        from acquisitions import notifier, pursuer, scanner, store as acq_store
+        from sequencer.mailer import SendResult
+
+        # Save multi-line custom offer template containing % and quotes
+        custom_tpl = (
+            'Hi {broker_greeting},\n\nWe can offer 10% down at 6% interest for {deal_title} — '
+            '"clean close" guaranteed.\n\nBest,\n{sender_name}'
+        )
+        pursuer.save_template(custom_tpl)
+        self.assertEqual(pursuer.load_template(), custom_tpl)
+
+        conn = acq_store.connect()
+        try:
+            csv_text = (
+                "title,asking_price,broker_email,broker_phone,listing_url,location,asset_type\n"
+                "Midwest Self-Storage 42 Units,$450000,broker@example.com,231-555-0199,"
+                "https://www.loopnet.com/Listing/self-storage-seller-financing/12345/,Manistee MI,real_estate\n"
+            )
+            imp = scanner.import_deals_text(conn, csv_text)
+            self.assertEqual(imp["new"], 1)
+
+            deals = acq_store.list_deals(conn)
+            self.assertEqual(len(deals), 1)
+            subj, body = pursuer.compose_inquiry(deals[0], step=1)
+            self.assertIn("Midwest Self-Storage", subj)
+            self.assertIn("10% down at 6% interest", body)
+            self.assertIn("https://www.loopnet.com/Listing/self-storage-seller-financing/12345/", body)
+
+            with patch("sequencer.mailer.send_email", return_value=SendResult(status="sent", message_id="<acq-1@tomey>")) as mock_send:
+                res = pursuer.pursue_due_deals(conn)
+                self.assertEqual(res["sent"], 1)
+                self.assertEqual(mock_send.call_count, 1)
+
+            updated = acq_store.get_deal(conn, int(deals[0]["id"]))
+            self.assertEqual(updated["stage"], "pursuing")
+            self.assertEqual(updated["step_sent"], 1)
+            self.assertEqual(updated["last_message_id"], "<acq-1@tomey>")
+
+            # Alert dispatch on YES reply (SMTP + push webhook)
+            os.environ["ACQ_PUSH_URL"] = "https://ntfy.sh/test-tomey-acq"
+            with patch("sequencer.mailer.send_email", return_value=SendResult(status="sent")) as mock_alert_mail, \
+                 patch("httpx.post", return_value=MagicMock(status_code=200)) as mock_push:
+                ok = notifier.send_owner_alert(
+                    updated,
+                    "interested",
+                    "Re: Midwest Self-Storage",
+                    "Yes, owner will carry 80% for 10 years. Let's sign the NDA!",
+                )
+                self.assertTrue(ok)
+                self.assertEqual(mock_alert_mail.call_count, 1)
+                self.assertEqual(mock_push.call_count, 1)
+        finally:
+            conn.close()
+
+    def test_acquisitions_web_ui_and_apis(self) -> None:
+        from webui.app import app
+
+        client = app.test_client()
+        resp = client.get("/acquisitions")
+        self.assertEqual(resp.status_code, 200)
+        html_body = resp.get_data(as_text=True)
+        self.assertIn("24/7 Seller-Financing Acquisitions", html_body)
+        self.assertIn("#000000", html_body)
+
+        # Save settings including multi-line template with % and quotes
+        save_r = client.post(
+            "/api/acquisitions/settings",
+            json={
+                "regions": "Michigan, Indiana",
+                "asset_focus": "both",
+                "max_price": "650000",
+                "daily_cap": "12",
+                "scan_hours": "4",
+                "alert_email": "isaiztomey7@gmail.com",
+                "push_url": "https://ntfy.sh/tomey-private",
+                "brokerage_urls": "https://www.bizbuysell.com/michigan-businesses-for-sale/\nhttps://www.loopnet.com/",
+                "custom_queries": "laundromat seller financing Michigan",
+                "offer_template": 'Hi {broker_greeting},\nInterested in 10% down "seller carry" for {deal_title}.',
+            },
+        )
+        self.assertEqual(save_r.status_code, 200, save_r.get_data(as_text=True))
+        self.assertTrue(save_r.get_json()["ok"])
+
+        # Import a CSV deal via API and move it to under_contract
+        imp_r = client.post(
+            "/api/acquisitions/import",
+            json={
+                "text": "title,asking_price,broker_email,listing_url\nAuto Repair Shop Seller Carry,$290000,deals@broker.test,https://www.bizbuysell.com/Business-Opportunity/auto-shop/99/"
+            },
+        )
+        self.assertEqual(imp_r.status_code, 200)
+        self.assertEqual(imp_r.get_json()["new"], 1)
+
+        from acquisitions import store as acq_store
+        conn = acq_store.connect()
+        try:
+            did = int(acq_store.list_deals(conn)[0]["id"])
+        finally:
+            conn.close()
+
+        st_r = client.post(f"/api/acquisitions/deal/{did}/stage", json={"stage": "under_contract"})
+        self.assertEqual(st_r.status_code, 200)
+        sum_r = client.get("/api/acquisitions/summary")
+        self.assertEqual(sum_r.status_code, 200)
+        self.assertEqual(sum_r.get_json()["stats"]["under_contract"], 1)
+
+    def test_automatic_sender_runs_acquisitions_even_when_outreach_paused(self) -> None:
+        import automatic_sender
+
+        os.environ["OUTREACH_AUTOSEND_ENABLED"] = "0"
+        os.environ["ACQ_AUTOPILOT_ENABLED"] = "1"
+        with patch("acquisitions.autopilot.run_tick", return_value={"ok": True, "ran": True}) as mock_tick:
+            rc = automatic_sender.main()
+            self.assertEqual(rc, 0)
+            self.assertEqual(mock_tick.call_count, 1)
+
+
+if __name__ == "__main__":
+    unittest.main()
