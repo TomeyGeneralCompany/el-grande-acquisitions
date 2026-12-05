@@ -287,5 +287,125 @@ class AcquisitionsTestCase(unittest.TestCase):
         self.assertEqual(os.environ.get("ACQ_ZERO_DOWN_ONLY"), "1")
 
 
+
+    def test_v20_underwriting_loi_pdf_subsidiaries_multichannel_and_digest(self) -> None:
+        from acquisitions import documents, multichannel, notifier, pursuer, scanner, store as acq_store, underwriter
+        from sequencer.mailer import SendResult
+        from webui.app import app
+
+        # 1. Underwriting DSCR & overpriced trap filter
+        uw_good = underwriter.underwrite_deal({"asking_price": "$400,000", "cash_flow": "$120,000"}, annual_rate_pct=7.0, term_years=10)
+        self.assertEqual(uw_good["verdict"], "CASH_FLOW_POSITIVE")
+        self.assertGreaterEqual(uw_good["dscr"], 1.25)
+        self.assertGreater(uw_good["monthly_net"], 0)
+
+        uw_bad = underwriter.underwrite_deal({"asking_price": "$900,000", "cash_flow": "$55,000"}, annual_rate_pct=7.0, term_years=10)
+        self.assertEqual(uw_bad["verdict"], "OVERPRICED")
+        self.assertLess(uw_bad["dscr"], 1.0)
+
+        conn = acq_store.connect()
+        try:
+            csv_text = (
+                "title,asking_price,cash_flow,broker_email,broker_phone,listing_url,terms\n"
+                "Cash-Flowing Mobile Mechanic Route,$300000,$110000,good@broker.test,231-555-0101,https://www.bizbuysell.com/mech/10/,100% seller financing zero down\n"
+                "Overpriced Boutique,$900000,$45000,bad@broker.test,231-555-0102,https://www.bizbuysell.com/boutique/11/,seller financing zero down\n"
+            )
+            scanner.import_deals_text(conn, csv_text, verify_dns=False)
+
+            # ACQ_SKIP_OVERPRICED=1 must skip the overpriced deal and pursue only the cash-flowing one
+            os.environ["ACQ_SKIP_OVERPRICED"] = "1"
+            sent_to: list[str] = []
+            def _fake_mail(to_addr, subj, body, **kw):
+                sent_to.append(to_addr)
+                return SendResult(status="sent", message_id="<uw-1@tomey>")
+
+            with patch("sequencer.mailer.send_email", side_effect=_fake_mail):
+                res = pursuer.pursue_due_deals(conn, max_sends=5)
+                self.assertEqual(res["sent"], 1)
+                self.assertEqual(sent_to, ["good@broker.test"])
+
+            # 2. Subsidiaries & Fold-In vs. Standalone Advisor
+            acq_store.upsert_subsidiary(conn, {
+                "name": "All By DeVoll LLC",
+                "industry": "Mobile Mechanic & Hauling",
+                "monthly_revenue": "14000",
+                "monthly_expenses": "7500",
+                "cash_reserve": "20000",
+                "manager_name": "Lead Tech",
+                "autonomy_score": 8,
+            })
+            subs = acq_store.list_subsidiaries(conn)
+            self.assertEqual(len(subs), 1)
+            self.assertEqual(subs[0]["monthly_net"], 6500)
+
+            good_deal = acq_store.list_deals(conn, cash_flow_positive_only=True)[0]
+            struct_biz = underwriter.analyze_structure(good_deal, subs)
+            self.assertEqual(struct_biz["recommendation"], "FOLD_INTO_SUBSIDIARY")
+            self.assertEqual(struct_biz["matched_subsidiary"], "All By DeVoll LLC")
+
+            struct_re = underwriter.analyze_structure({"title": "12-Unit Apartment", "asset_type": "real_estate", "asking_price_num": 650000}, subs)
+            self.assertEqual(struct_re["recommendation"], "RUN_STANDALONE")
+
+            # 3. Twilio SMS pursuit
+            os.environ["ACQ_SMS_ENABLED"] = "1"
+            os.environ["TWILIO_ACCOUNT_SID"] = "AC" + "1" * 32
+            os.environ["TWILIO_AUTH_TOKEN"] = "tok123"
+            os.environ["TWILIO_FROM_NUMBER"] = "+12315550000"
+            mock_resp = MagicMock(status_code=201, headers={"content-type": "application/json"})
+            mock_resp.json.return_value = {"sid": "SM12345"}
+            with patch("httpx.post", return_value=mock_resp) as m_sms:
+                sms_res = multichannel.pursue_sms_deals(conn, max_sms=5)
+                self.assertEqual(sms_res["sent"], 1)
+                self.assertEqual(m_sms.call_count, 1)
+
+            # 4. Auto-screening buyer-bio reply (sends once, never duplicates)
+            os.environ["ACQ_AUTO_SCREEN_REPLY"] = "1"
+            with patch("sequencer.mailer.send_email", return_value=SendResult(status="sent", message_id="<bio-1@tomey>")) as m_bio:
+                ok1 = notifier.maybe_send_screening_reply(
+                    conn, good_deal, "info_requested", "Re: Inquiry", "Can you tell me about your buyer profile and acquisition criteria?"
+                )
+                self.assertTrue(ok1)
+                refreshed = acq_store.get_deal(conn, int(good_deal["id"]))
+                ok2 = notifier.maybe_send_screening_reply(
+                    conn, refreshed, "info_requested", "Re: Inquiry", "Tell me about your buyer profile"
+                )
+                self.assertFalse(ok2)
+                self.assertEqual(m_bio.call_count, 1)
+
+            # 5. Daily Executive Digest (once per day)
+            os.environ["ACQ_DIGEST_ENABLED"] = "1"
+            os.environ["ACQ_DIGEST_HOUR"] = "0"
+            with patch("sequencer.mailer.send_email", return_value=SendResult(status="sent")) as m_dig:
+                d1 = notifier.send_daily_digest_if_due(conn)
+                self.assertTrue(d1["sent"])
+                d2 = notifier.send_daily_digest_if_due(conn)
+                self.assertFalse(d2["sent"])
+                self.assertEqual(d2["reason"], "already_sent_today")
+                self.assertEqual(m_dig.call_count, 1)
+
+            good_id = int(good_deal["id"])
+        finally:
+            conn.close()
+
+        # 6. LOI PDF, Buyer Profile PDF, Subsidiaries API & Read-Only Companion Feed
+        client = app.test_client()
+        r_loi = client.get(f"/acquisitions/deal/{good_id}/loi.pdf")
+        self.assertEqual(r_loi.status_code, 200)
+        self.assertEqual(r_loi.mimetype, "application/pdf")
+        self.assertTrue(r_loi.data.startswith(b"%PDF-"))
+        self.assertGreater(len(r_loi.data), 1000)
+
+        r_bp = client.get("/acquisitions/buyer-profile.pdf")
+        self.assertEqual(r_bp.status_code, 200)
+        self.assertTrue(r_bp.data.startswith(b"%PDF-"))
+
+        r_comp = client.get("/api/acquisitions/companion")
+        self.assertEqual(r_comp.status_code, 200)
+        comp = r_comp.get_json()
+        self.assertTrue(comp["ok"])
+        self.assertEqual(comp["subsidiaries"]["monthly_net"], 6500)
+        self.assertEqual(comp["stats"]["cash_flow_positive"], 1)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -1,12 +1,12 @@
-"""SQLite persistence for seller-financing acquisition deals, outreach steps, and owner alerts."""
+"""SQLite persistence for seller-financing acquisition deals, underwriting, multi-channel outreach, and subsidiaries."""
 
 from __future__ import annotations
 
 from datetime import datetime, timedelta
-import json
 import sqlite3
 from typing import Any
 
+from acquisitions import underwriter
 from storage import store as base_store
 
 DDL = """
@@ -21,6 +21,11 @@ CREATE TABLE IF NOT EXISTS acquisition_deals (
     asking_price TEXT NOT NULL DEFAULT '',
     asking_price_num INTEGER,
     cash_flow TEXT NOT NULL DEFAULT '',
+    cash_flow_num INTEGER,
+    monthly_payment INTEGER NOT NULL DEFAULT 0,
+    monthly_net INTEGER NOT NULL DEFAULT 0,
+    dscr REAL NOT NULL DEFAULT 0.0,
+    underwrite_verdict TEXT NOT NULL DEFAULT 'NEEDS_FINANCIALS',
     terms_note TEXT NOT NULL DEFAULT '',
     financing_score INTEGER NOT NULL DEFAULT 0,
     financing_signals TEXT NOT NULL DEFAULT '',
@@ -30,12 +35,16 @@ CREATE TABLE IF NOT EXISTS acquisition_deals (
     broker_email TEXT NOT NULL DEFAULT '',
     email_status TEXT NOT NULL DEFAULT 'unknown',
     broker_phone TEXT NOT NULL DEFAULT '',
+    contact_form_url TEXT NOT NULL DEFAULT '',
     excerpt TEXT NOT NULL DEFAULT '',
     stage TEXT NOT NULL DEFAULT 'queued',
     step_sent INTEGER NOT NULL DEFAULT 0,
     last_sent_at TEXT NOT NULL DEFAULT '',
     next_send_at TEXT NOT NULL DEFAULT '',
     last_message_id TEXT NOT NULL DEFAULT '',
+    sms_sent_at TEXT NOT NULL DEFAULT '',
+    form_submitted_at TEXT NOT NULL DEFAULT '',
+    auto_replied_at TEXT NOT NULL DEFAULT '',
     reply_classification TEXT NOT NULL DEFAULT '',
     reply_snippet TEXT NOT NULL DEFAULT '',
     replied_at TEXT NOT NULL DEFAULT '',
@@ -73,26 +82,53 @@ CREATE TABLE IF NOT EXISTS acquisition_runs (
     ended_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS acquisition_subsidiaries (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL UNIQUE,
+    industry TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'active',
+    monthly_revenue INTEGER NOT NULL DEFAULT 0,
+    monthly_expenses INTEGER NOT NULL DEFAULT 0,
+    cash_reserve INTEGER NOT NULL DEFAULT 0,
+    manager_name TEXT NOT NULL DEFAULT '',
+    autonomy_score INTEGER NOT NULL DEFAULT 5,
+    notes TEXT NOT NULL DEFAULT '',
+    updated_at TEXT NOT NULL
+);
+
 CREATE INDEX IF NOT EXISTS idx_acq_deals_stage ON acquisition_deals(stage);
 CREATE INDEX IF NOT EXISTS idx_acq_deals_email ON acquisition_deals(broker_email);
 CREATE INDEX IF NOT EXISTS idx_acq_deals_msgid ON acquisition_deals(last_message_id);
 """
 
+_MIGRATION_COLS: tuple[tuple[str, str], ...] = (
+    ("zero_down", "INTEGER NOT NULL DEFAULT 0"),
+    ("priority_tier", "TEXT NOT NULL DEFAULT 'standard'"),
+    ("cash_flow_num", "INTEGER"),
+    ("monthly_payment", "INTEGER NOT NULL DEFAULT 0"),
+    ("monthly_net", "INTEGER NOT NULL DEFAULT 0"),
+    ("dscr", "REAL NOT NULL DEFAULT 0.0"),
+    ("underwrite_verdict", "TEXT NOT NULL DEFAULT 'NEEDS_FINANCIALS'"),
+    ("contact_form_url", "TEXT NOT NULL DEFAULT ''"),
+    ("sms_sent_at", "TEXT NOT NULL DEFAULT ''"),
+    ("form_submitted_at", "TEXT NOT NULL DEFAULT ''"),
+    ("auto_replied_at", "TEXT NOT NULL DEFAULT ''"),
+)
+
 
 def connect() -> sqlite3.Connection:
     conn = base_store.connect()
     conn.row_factory = sqlite3.Row
-    conn.executescript(DDL)
+    ensure_tables(conn)
     return conn
 
 
 def ensure_tables(conn: sqlite3.Connection) -> None:
     conn.executescript(DDL)
     cols = {row[1] for row in conn.execute("PRAGMA table_info(acquisition_deals)").fetchall()}
-    if "zero_down" not in cols:
-        conn.execute("ALTER TABLE acquisition_deals ADD COLUMN zero_down INTEGER NOT NULL DEFAULT 0")
-    if "priority_tier" not in cols:
-        conn.execute("ALTER TABLE acquisition_deals ADD COLUMN priority_tier TEXT NOT NULL DEFAULT 'standard'")
+    for col_name, col_def in _MIGRATION_COLS:
+        if col_name not in cols:
+            conn.execute(f"ALTER TABLE acquisition_deals ADD COLUMN {col_name} {col_def}")
 
 
 def _now() -> str:
@@ -105,37 +141,60 @@ def upsert_deal(conn: sqlite3.Connection, deal: dict[str, Any], *, now: str | No
     key = str(deal.get("deal_key") or "").strip()
     if not key:
         raise ValueError("deal_key is required")
+
+    uw = underwriter.underwrite_deal(deal)
     existing = conn.execute(
-        "SELECT id, broker_email, email_status, broker_phone, stage FROM acquisition_deals WHERE deal_key = ?",
+        "SELECT id, broker_email, email_status, broker_phone, contact_form_url, stage FROM acquisition_deals WHERE deal_key = ?",
         (key,),
     ).fetchone()
     if existing:
         did = int(existing["id"])
-        # Enrich missing contact info without overwriting active pursuit stage
         new_email = str(deal.get("broker_email") or "").strip() or existing["broker_email"]
         new_status = str(deal.get("email_status") or "").strip() if deal.get("broker_email") else existing["email_status"]
         new_phone = str(deal.get("broker_phone") or "").strip() or existing["broker_phone"]
+        new_form = str(deal.get("contact_form_url") or "").strip() or existing["contact_form_url"]
         conn.execute(
             """UPDATE acquisition_deals
                SET title = COALESCE(NULLIF(?, ''), title),
                    asking_price = COALESCE(NULLIF(?, ''), asking_price),
                    asking_price_num = COALESCE(?, asking_price_num),
                    cash_flow = COALESCE(NULLIF(?, ''), cash_flow),
+                   cash_flow_num = COALESCE(?, cash_flow_num),
+                   monthly_payment = CASE WHEN ? > 0 THEN ? ELSE monthly_payment END,
+                   monthly_net = CASE WHEN ? IS NOT NULL THEN ? ELSE monthly_net END,
+                   dscr = CASE WHEN ? > 0 THEN ? ELSE dscr END,
+                   underwrite_verdict = CASE WHEN ? != 'NEEDS_FINANCIALS' THEN ? ELSE underwrite_verdict END,
                    terms_note = COALESCE(NULLIF(?, ''), terms_note),
                    financing_score = MAX(financing_score, ?),
                    financing_signals = COALESCE(NULLIF(?, ''), financing_signals),
+                   zero_down = MAX(zero_down, ?),
+                   priority_tier = CASE
+                       WHEN zero_down = 1 OR ? = 1 THEN 'zero_down'
+                       WHEN ? = 'seller_financing' OR priority_tier = 'seller_financing' THEN 'seller_financing'
+                       ELSE priority_tier
+                   END,
                    broker_name = COALESCE(NULLIF(?, ''), broker_name),
                    broker_email = ?,
                    email_status = ?,
                    broker_phone = ?,
+                   contact_form_url = ?,
                    excerpt = COALESCE(NULLIF(?, ''), excerpt),
                    updated_at = ?
                WHERE id = ?""",
             (
                 str(deal.get("title") or "").strip(),
                 str(deal.get("asking_price") or "").strip(),
-                deal.get("asking_price_num"),
+                uw["asking_price_num"],
                 str(deal.get("cash_flow") or "").strip(),
+                uw["cash_flow_num"],
+                uw["monthly_payment"],
+                uw["monthly_payment"],
+                uw["cash_flow_num"],
+                uw["monthly_net"],
+                uw["dscr"],
+                uw["dscr"],
+                uw["verdict"],
+                uw["verdict"],
                 str(deal.get("terms_note") or "").strip(),
                 int(deal.get("financing_score") or 0),
                 str(deal.get("financing_signals") or "").strip(),
@@ -146,6 +205,7 @@ def upsert_deal(conn: sqlite3.Connection, deal: dict[str, Any], *, now: str | No
                 new_email,
                 new_status or "unknown",
                 new_phone,
+                new_form[:600],
                 str(deal.get("excerpt") or "").strip()[:1200],
                 ts,
                 did,
@@ -157,11 +217,12 @@ def upsert_deal(conn: sqlite3.Connection, deal: dict[str, Any], *, now: str | No
     cur = conn.execute(
         """INSERT INTO acquisition_deals (
                deal_key, title, asset_type, platform, listing_url, location,
-               asking_price, asking_price_num, cash_flow, terms_note,
-               financing_score, financing_signals, zero_down, priority_tier,
-               broker_name, broker_email, email_status, broker_phone, excerpt,
-               stage, discovered_at, updated_at
-           ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+               asking_price, asking_price_num, cash_flow, cash_flow_num,
+               monthly_payment, monthly_net, dscr, underwrite_verdict,
+               terms_note, financing_score, financing_signals, zero_down, priority_tier,
+               broker_name, broker_email, email_status, broker_phone, contact_form_url,
+               excerpt, stage, discovered_at, updated_at
+           ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
         (
             key,
             str(deal.get("title") or "Untitled Opportunity").strip()[:220],
@@ -170,8 +231,13 @@ def upsert_deal(conn: sqlite3.Connection, deal: dict[str, Any], *, now: str | No
             str(deal.get("listing_url") or "").strip()[:600],
             str(deal.get("location") or "").strip()[:160],
             str(deal.get("asking_price") or "").strip()[:80],
-            deal.get("asking_price_num"),
+            uw["asking_price_num"],
             str(deal.get("cash_flow") or "").strip()[:80],
+            uw["cash_flow_num"],
+            uw["monthly_payment"],
+            uw["monthly_net"],
+            uw["dscr"],
+            uw["verdict"],
             str(deal.get("terms_note") or "").strip()[:240],
             int(deal.get("financing_score") or 0),
             str(deal.get("financing_signals") or "").strip()[:300],
@@ -181,6 +247,7 @@ def upsert_deal(conn: sqlite3.Connection, deal: dict[str, Any], *, now: str | No
             str(deal.get("broker_email") or "").strip()[:200],
             str(deal.get("email_status") or "unknown").strip(),
             str(deal.get("broker_phone") or "").strip()[:60],
+            str(deal.get("contact_form_url") or "").strip()[:600],
             str(deal.get("excerpt") or "").strip()[:1200],
             str(deal.get("stage") or "queued").strip(),
             ts,
@@ -191,11 +258,40 @@ def upsert_deal(conn: sqlite3.Connection, deal: dict[str, Any], *, now: str | No
     return int(cur.lastrowid), True
 
 
+def reunderwrite_all(conn: sqlite3.Connection) -> int:
+    """Recompute zero-down DSCR & monthly net cash flow across all stored deals."""
+    ensure_tables(conn)
+    rows = conn.execute("SELECT * FROM acquisition_deals").fetchall()
+    updated = 0
+    for r in rows:
+        d = dict(r)
+        uw = underwriter.underwrite_deal(d)
+        conn.execute(
+            """UPDATE acquisition_deals
+               SET asking_price_num = ?, cash_flow_num = ?, monthly_payment = ?,
+                   monthly_net = ?, dscr = ?, underwrite_verdict = ?
+               WHERE id = ?""",
+            (
+                uw["asking_price_num"],
+                uw["cash_flow_num"],
+                uw["monthly_payment"],
+                uw["monthly_net"],
+                uw["dscr"],
+                uw["verdict"],
+                int(d["id"]),
+            ),
+        )
+        updated += 1
+    conn.commit()
+    return updated
+
+
 def list_deals(
     conn: sqlite3.Connection,
     *,
     stage: str = "",
     zero_down_only: bool = False,
+    cash_flow_positive_only: bool = False,
     limit: int = 200,
 ) -> list[dict[str, Any]]:
     ensure_tables(conn)
@@ -207,12 +303,15 @@ def list_deals(
         params.append(stage)
     if zero_down_only:
         clauses.append("zero_down = 1")
+    if cash_flow_positive_only:
+        clauses.append("underwrite_verdict = 'CASH_FLOW_POSITIVE'")
     if clauses:
         sql += " WHERE " + " AND ".join(clauses)
     sql += (
         " ORDER BY CASE stage WHEN 'interested' THEN 0 WHEN 'info_requested' THEN 1 "
         "WHEN 'under_contract' THEN 2 WHEN 'pursuing' THEN 3 WHEN 'queued' THEN 4 ELSE 5 END, "
-        "zero_down DESC, financing_score DESC, updated_at DESC LIMIT ?"
+        "zero_down DESC, CASE underwrite_verdict WHEN 'CASH_FLOW_POSITIVE' THEN 0 WHEN 'MARGINAL' THEN 1 "
+        "WHEN 'NEEDS_FINANCIALS' THEN 2 ELSE 3 END, financing_score DESC, updated_at DESC LIMIT ?"
     )
     params.append(max(1, int(limit)))
     return [dict(r) for r in conn.execute(sql, params).fetchall()]
@@ -247,20 +346,78 @@ def deals_due_for_pursuit(
     limit: int = 10,
     max_steps: int = 3,
     zero_down_only: bool = False,
+    skip_overpriced: bool = False,
 ) -> list[dict[str, Any]]:
     ensure_tables(conn)
     ts = now or _now()
-    zd_clause = " AND zero_down = 1" if zero_down_only else ""
+    extra = ""
+    if zero_down_only:
+        extra += " AND zero_down = 1"
+    if skip_overpriced:
+        extra += " AND underwrite_verdict != 'OVERPRICED'"
     rows = conn.execute(
         f"""SELECT * FROM acquisition_deals
-           WHERE stage IN ('queued', 'pursuing')
-             AND broker_email != ''
-             AND email_status IN ('valid', 'manual', 'unknown')
-             AND step_sent < ?
-             AND (next_send_at = '' OR next_send_at <= ?){zd_clause}
-           ORDER BY zero_down DESC, financing_score DESC, step_sent ASC, id ASC
-           LIMIT ?""",
+            WHERE stage IN ('queued', 'pursuing')
+              AND broker_email != ''
+              AND email_status IN ('valid', 'manual', 'unknown')
+              AND step_sent < ?
+              AND (next_send_at = '' OR next_send_at <= ?){extra}
+            ORDER BY zero_down DESC,
+                     CASE underwrite_verdict WHEN 'CASH_FLOW_POSITIVE' THEN 0 WHEN 'MARGINAL' THEN 1 WHEN 'NEEDS_FINANCIALS' THEN 2 ELSE 3 END,
+                     financing_score DESC, step_sent ASC, id ASC
+            LIMIT ?""",
         (int(max_steps), ts, max(1, int(limit))),
+    ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def deals_due_for_sms(
+    conn: sqlite3.Connection,
+    *,
+    limit: int = 10,
+    zero_down_only: bool = False,
+    skip_overpriced: bool = False,
+) -> list[dict[str, Any]]:
+    ensure_tables(conn)
+    extra = ""
+    if zero_down_only:
+        extra += " AND zero_down = 1"
+    if skip_overpriced:
+        extra += " AND underwrite_verdict != 'OVERPRICED'"
+    rows = conn.execute(
+        f"""SELECT * FROM acquisition_deals
+            WHERE stage IN ('queued', 'pursuing')
+              AND broker_phone != ''
+              AND sms_sent_at = ''{extra}
+            ORDER BY zero_down DESC, financing_score DESC, id ASC
+            LIMIT ?""",
+        (max(1, int(limit)),),
+    ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def deals_due_for_form_submit(
+    conn: sqlite3.Connection,
+    *,
+    limit: int = 5,
+    zero_down_only: bool = False,
+    skip_overpriced: bool = False,
+) -> list[dict[str, Any]]:
+    ensure_tables(conn)
+    extra = ""
+    if zero_down_only:
+        extra += " AND zero_down = 1"
+    if skip_overpriced:
+        extra += " AND underwrite_verdict != 'OVERPRICED'"
+    rows = conn.execute(
+        f"""SELECT * FROM acquisition_deals
+            WHERE stage = 'queued'
+              AND broker_email = ''
+              AND contact_form_url != ''
+              AND form_submitted_at = ''{extra}
+            ORDER BY zero_down DESC, financing_score DESC, id ASC
+            LIMIT ?""",
+        (max(1, int(limit)),),
     ).fetchall()
     return [dict(r) for r in rows]
 
@@ -294,6 +451,59 @@ def record_outbound(
                updated_at = ?
            WHERE id = ?""",
         (int(step), ts, next_dt, message_id, ts, int(deal_id)),
+    )
+    conn.commit()
+
+
+def record_sms_sent(conn: sqlite3.Connection, deal_id: int, body: str, sid: str = "", now: str | None = None) -> None:
+    ensure_tables(conn)
+    ts = now or _now()
+    conn.execute(
+        """INSERT INTO acquisition_messages (deal_id, direction, step, subject, body, message_id, created_at)
+           VALUES (?, 'outbound_sms', 0, 'Twilio SMS', ?, ?, ?)""",
+        (int(deal_id), body[:1000], sid, ts),
+    )
+    conn.execute(
+        """UPDATE acquisition_deals
+           SET sms_sent_at = ?,
+               stage = CASE WHEN stage = 'queued' THEN 'pursuing' ELSE stage END,
+               updated_at = ?
+           WHERE id = ?""",
+        (ts, ts, int(deal_id)),
+    )
+    conn.commit()
+
+
+def record_form_submitted(conn: sqlite3.Connection, deal_id: int, form_url: str, note: str = "", now: str | None = None) -> None:
+    ensure_tables(conn)
+    ts = now or _now()
+    conn.execute(
+        """INSERT INTO acquisition_messages (deal_id, direction, step, subject, body, message_id, created_at)
+           VALUES (?, 'outbound_form', 0, 'Broker Contact Form', ?, ?, ?)""",
+        (int(deal_id), note[:1000], form_url[:300], ts),
+    )
+    conn.execute(
+        """UPDATE acquisition_deals
+           SET form_submitted_at = ?,
+               stage = CASE WHEN stage = 'queued' THEN 'pursuing' ELSE stage END,
+               updated_at = ?
+           WHERE id = ?""",
+        (ts, ts, int(deal_id)),
+    )
+    conn.commit()
+
+
+def record_auto_reply(conn: sqlite3.Connection, deal_id: int, subject: str, body: str, message_id: str = "", now: str | None = None) -> None:
+    ensure_tables(conn)
+    ts = now or _now()
+    conn.execute(
+        """INSERT INTO acquisition_messages (deal_id, direction, step, subject, body, message_id, classification, created_at)
+           VALUES (?, 'outbound_auto_reply', 0, ?, ?, ?, 'buyer_profile', ?)""",
+        (int(deal_id), subject, body[:4000], message_id, ts),
+    )
+    conn.execute(
+        "UPDATE acquisition_deals SET auto_replied_at = ?, updated_at = ? WHERE id = ?",
+        (ts, ts, int(deal_id)),
     )
     conn.commit()
 
@@ -394,6 +604,14 @@ def last_scan_time(conn: sqlite3.Connection) -> str | None:
     return str(row["ended_at"]) if row else None
 
 
+def last_digest_date(conn: sqlite3.Connection) -> str:
+    ensure_tables(conn)
+    row = conn.execute(
+        "SELECT started_at FROM acquisition_runs WHERE kind = 'digest' AND outcome = 'ok' ORDER BY id DESC LIMIT 1"
+    ).fetchone()
+    return str(row["started_at"])[:10] if row else ""
+
+
 def recent_runs(conn: sqlite3.Connection, limit: int = 12) -> list[dict[str, Any]]:
     ensure_tables(conn)
     rows = conn.execute(
@@ -402,9 +620,87 @@ def recent_runs(conn: sqlite3.Connection, limit: int = 12) -> list[dict[str, Any
     return [dict(r) for r in rows]
 
 
-def summary_stats(conn: sqlite3.Connection) -> dict[str, int]:
+# --- Subsidiaries & Holding-Company Health ---
+
+def upsert_subsidiary(conn: sqlite3.Connection, data: dict[str, Any], *, now: str | None = None) -> int:
     ensure_tables(conn)
-    counts = {
+    ts = now or _now()
+    name = str(data.get("name") or "").strip()[:140]
+    if not name:
+        raise ValueError("Subsidiary name is required")
+    industry = str(data.get("industry") or "").strip()[:140]
+    status = str(data.get("status") or "active").strip().lower()
+    if status not in ("active", "ramping", "paused", "sold"):
+        status = "active"
+    rev = max(0, int(underwriter.parse_money(data.get("monthly_revenue")) or 0))
+    exp = max(0, int(underwriter.parse_money(data.get("monthly_expenses")) or 0))
+    res = max(0, int(underwriter.parse_money(data.get("cash_reserve")) or 0))
+    mgr = str(data.get("manager_name") or "").strip()[:100]
+    auto_score = max(1, min(10, int(str(data.get("autonomy_score") or "5"))))
+    notes = str(data.get("notes") or "").strip()[:600]
+
+    existing = conn.execute("SELECT id FROM acquisition_subsidiaries WHERE LOWER(name) = LOWER(?)", (name,)).fetchone()
+    if existing:
+        sid = int(existing["id"])
+        conn.execute(
+            """UPDATE acquisition_subsidiaries
+               SET name = ?, industry = ?, status = ?, monthly_revenue = ?, monthly_expenses = ?,
+                   cash_reserve = ?, manager_name = ?, autonomy_score = ?, notes = ?, updated_at = ?
+               WHERE id = ?""",
+            (name, industry, status, rev, exp, res, mgr, auto_score, notes, ts, sid),
+        )
+        conn.commit()
+        return sid
+
+    cur = conn.execute(
+        """INSERT INTO acquisition_subsidiaries
+           (name, industry, status, monthly_revenue, monthly_expenses, cash_reserve, manager_name, autonomy_score, notes, updated_at)
+           VALUES (?,?,?,?,?,?,?,?,?,?)""",
+        (name, industry, status, rev, exp, res, mgr, auto_score, notes, ts),
+    )
+    conn.commit()
+    return int(cur.lastrowid)
+
+
+def list_subsidiaries(conn: sqlite3.Connection) -> list[dict[str, Any]]:
+    ensure_tables(conn)
+    rows = conn.execute("SELECT * FROM acquisition_subsidiaries ORDER BY status ASC, name ASC").fetchall()
+    out: list[dict[str, Any]] = []
+    for r in rows:
+        d = dict(r)
+        d["monthly_net"] = int(d["monthly_revenue"]) - int(d["monthly_expenses"])
+        d["margin_pct"] = round((d["monthly_net"] / d["monthly_revenue"]) * 100.0, 1) if d["monthly_revenue"] > 0 else 0.0
+        out.append(d)
+    return out
+
+
+def delete_subsidiary(conn: sqlite3.Connection, sub_id: int) -> None:
+    ensure_tables(conn)
+    conn.execute("DELETE FROM acquisition_subsidiaries WHERE id = ?", (int(sub_id),))
+    conn.commit()
+
+
+def subsidiary_summary(conn: sqlite3.Connection) -> dict[str, Any]:
+    subs = list_subsidiaries(conn)
+    active = [s for s in subs if s["status"] in ("active", "ramping")]
+    total_rev = sum(s["monthly_revenue"] for s in active)
+    total_exp = sum(s["monthly_expenses"] for s in active)
+    total_net = total_rev - total_exp
+    total_res = sum(s["cash_reserve"] for s in active)
+    avg_auto = round(sum(s["autonomy_score"] for s in active) / len(active), 1) if active else 0.0
+    return {
+        "count": len(active),
+        "monthly_revenue": total_rev,
+        "monthly_expenses": total_exp,
+        "monthly_net": total_net,
+        "cash_reserve": total_res,
+        "avg_autonomy": avg_auto,
+    }
+
+
+def summary_stats(conn: sqlite3.Connection) -> dict[str, Any]:
+    ensure_tables(conn)
+    counts: dict[str, Any] = {
         "total": 0,
         "queued": 0,
         "pursuing": 0,
@@ -413,6 +709,10 @@ def summary_stats(conn: sqlite3.Connection) -> dict[str, int]:
         "under_contract": 0,
         "declined": 0,
         "zero_down": 0,
+        "cash_flow_positive": 0,
+        "overpriced": 0,
+        "sms_sent": 0,
+        "forms_submitted": 0,
         "with_email": 0,
         "sent_today": sent_today_count(conn),
     }
@@ -422,8 +722,13 @@ def summary_stats(conn: sqlite3.Connection) -> dict[str, int]:
         counts["total"] += n
         if st in counts:
             counts[st] = n
-    row_zd = conn.execute("SELECT COUNT(*) FROM acquisition_deals WHERE zero_down = 1 AND stage NOT IN ('declined', 'opt_out')").fetchone()
-    counts["zero_down"] = int(row_zd[0] or 0)
-    row_em = conn.execute("SELECT COUNT(*) FROM acquisition_deals WHERE broker_email != ''").fetchone()
-    counts["with_email"] = int(row_em[0] or 0)
+    counts["zero_down"] = int(conn.execute("SELECT COUNT(*) FROM acquisition_deals WHERE zero_down = 1 AND stage NOT IN ('declined', 'opt_out')").fetchone()[0] or 0)
+    counts["cash_flow_positive"] = int(conn.execute("SELECT COUNT(*) FROM acquisition_deals WHERE underwrite_verdict = 'CASH_FLOW_POSITIVE' AND stage NOT IN ('declined', 'opt_out')").fetchone()[0] or 0)
+    counts["overpriced"] = int(conn.execute("SELECT COUNT(*) FROM acquisition_deals WHERE underwrite_verdict = 'OVERPRICED'").fetchone()[0] or 0)
+    counts["sms_sent"] = int(conn.execute("SELECT COUNT(*) FROM acquisition_deals WHERE sms_sent_at != ''").fetchone()[0] or 0)
+    counts["forms_submitted"] = int(conn.execute("SELECT COUNT(*) FROM acquisition_deals WHERE form_submitted_at != ''").fetchone()[0] or 0)
+    counts["with_email"] = int(conn.execute("SELECT COUNT(*) FROM acquisition_deals WHERE broker_email != ''").fetchone()[0] or 0)
+    sub_sum = subsidiary_summary(conn)
+    counts["subsidiaries_count"] = sub_sum["count"]
+    counts["subsidiary_net_monthly"] = sub_sum["monthly_net"]
     return counts

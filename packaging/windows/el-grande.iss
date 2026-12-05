@@ -1,5 +1,5 @@
 #define MyAppName "El Grande"
-#define MyAppVersion "0.19.1"
+#define MyAppVersion "0.20.0"
 #define MyAppPublisher "Tomey General Company LLC"
 #define MyAppExeName "ElGrande.exe"
 

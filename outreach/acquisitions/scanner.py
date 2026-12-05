@@ -22,7 +22,7 @@ from urllib.parse import parse_qs, unquote, urljoin, urlsplit
 
 import httpx
 
-from acquisitions import store as acq_store
+from acquisitions import browser_scraper, store as acq_store
 from core.logbook import get_logger
 from enrichment import verify
 
@@ -249,13 +249,38 @@ def inspect_listing_url(
     host = (urlsplit(clean_url).hostname or "").lower().removeprefix("www.")
     page_title = ""
     page_text = ""
+    raw_html = ""
     links: list[str] = []
-    try:
-        resp = client.get(clean_url, headers={"User-Agent": _UA}, follow_redirects=True, timeout=14.0)
-        if resp.status_code < 400 and "text/html" in (resp.headers.get("content-type") or "").lower():
-            page_title, page_text, links = _strip_html(resp.text)
-    except Exception as exc:
-        log.debug("Could not fetch %s directly (%s); using search metadata.", clean_url, exc)
+    contact_form_url = ""
+    use_browser = os.environ.get("ACQ_BROWSER_SCRAPE_ENABLED", "0").strip() == "1"
+    if use_browser and browser_scraper.browser_available():
+        rendered = browser_scraper.fetch_rendered_html(clean_url)
+        if rendered:
+            raw_html = rendered.get("html") or ""
+            page_title = rendered.get("title") or ""
+            _, stripped, links = _strip_html(raw_html)
+            page_text = rendered.get("text") or stripped
+            if rendered.get("has_form"):
+                contact_form_url = rendered.get("final_url") or clean_url
+    if not page_text:
+        try:
+            resp = client.get(clean_url, headers={"User-Agent": _UA}, follow_redirects=True, timeout=14.0)
+            if resp.status_code < 400 and "text/html" in (resp.headers.get("content-type") or "").lower():
+                raw_html = resp.text
+                page_title, page_text, links = _strip_html(raw_html)
+                if re.search(r"<form\b", raw_html, re.I):
+                    contact_form_url = str(resp.url)
+        except Exception as exc:
+            log.debug("Could not fetch %s directly (%s); using search metadata.", clean_url, exc)
+        if not page_text and browser_scraper.browser_available():
+            rendered = browser_scraper.fetch_rendered_html(clean_url)
+            if rendered:
+                raw_html = rendered.get("html") or ""
+                page_title = rendered.get("title") or ""
+                _, stripped, links = _strip_html(raw_html)
+                page_text = rendered.get("text") or stripped
+                if rendered.get("has_form"):
+                    contact_form_url = rendered.get("final_url") or clean_url
 
     combined = " ".join(part for part in (hint_title, page_title, hint_snippet, page_text[:12000]) if part)
     title = (hint_title or page_title or host or "Opportunity").strip()
@@ -272,6 +297,8 @@ def inspect_listing_url(
                     try:
                         r2 = client.get(target, headers={"User-Agent": _UA}, follow_redirects=True, timeout=10.0)
                         if r2.status_code < 400:
+                            if not contact_form_url and re.search(r"<form\b", r2.text, re.I):
+                                contact_form_url = str(r2.url)
                             _, txt2, _ = _strip_html(r2.text)
                             emails = _extract_emails(txt2)
                             if emails:
@@ -319,6 +346,7 @@ def inspect_listing_url(
         "broker_email": best_email,
         "email_status": email_status,
         "broker_phone": phone,
+        "contact_form_url": contact_form_url,
         "excerpt": (hint_snippet or page_text[:450]).strip(),
     }
 
@@ -492,6 +520,7 @@ def import_deals_text(conn, raw_text: str, *, verify_dns: bool = True) -> dict[s
             "broker_email": email,
             "email_status": email_status,
             "broker_phone": norm.get("phone") or norm.get("broker_phone") or "",
+            "contact_form_url": norm.get("contact_form_url") or norm.get("form_url") or "",
             "excerpt": terms,
         }
         _, is_new = acq_store.upsert_deal(conn, deal)

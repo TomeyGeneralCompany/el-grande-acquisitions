@@ -406,7 +406,7 @@ def page_shell(content):
 <a href="/license">⚷ &nbsp;License</a>
 <a href="/settings">⚙ &nbsp;Settings</a>
 </div>
-<div class="sidebar-bottom"><strong>● System status</strong><div>El Grande v0.19.1</div>
+<div class="sidebar-bottom"><strong>● System status</strong><div>El Grande v0.20.0</div>
 <a href="/health">View connection status</a></div>
 </aside>
 <div class="dashboard-workspace">

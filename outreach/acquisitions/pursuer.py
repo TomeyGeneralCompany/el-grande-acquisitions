@@ -164,7 +164,10 @@ def pursue_due_deals(conn, *, dry_run: bool = False, max_sends: int | None = Non
         return {"sent": 0, "skipped_cap": True, "errors": []}
 
     zero_down_only = os.environ.get("ACQ_ZERO_DOWN_ONLY", "0").strip() == "1"
-    due = acq_store.deals_due_for_pursuit(conn, limit=remaining, max_steps=3, zero_down_only=zero_down_only)
+    skip_overpriced = os.environ.get("ACQ_SKIP_OVERPRICED", "0").strip() == "1"
+    due = acq_store.deals_due_for_pursuit(
+        conn, limit=remaining, max_steps=3, zero_down_only=zero_down_only, skip_overpriced=skip_overpriced
+    )
     sent = 0
     errors: list[str] = []
     for deal in due:

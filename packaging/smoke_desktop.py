@@ -50,6 +50,8 @@ def main() -> int:
                 "http://127.0.0.1:5050/prospects",
                 "http://127.0.0.1:5050/dialer",
                 "http://127.0.0.1:5050/acquisitions",
+                "http://127.0.0.1:5050/api/acquisitions/companion",
+                "http://127.0.0.1:5050/acquisitions/buyer-profile.pdf",
                 "http://127.0.0.1:5050/brand/logo.png",
             ):
                 with urllib.request.urlopen(url, timeout=10) as resp:
