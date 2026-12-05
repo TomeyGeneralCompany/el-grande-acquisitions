@@ -178,6 +178,23 @@ def _extract_phone(text: str) -> str:
     return f"({m.group(1)}) {m.group(2)}-{m.group(3)}"
 
 
+def _extract_html_contacts(raw_html: str, links: list[str], plain_text: str) -> tuple[list[str], str]:
+    """Extract emails & phone from visible text, mailto:/tel: hrefs, and JSON-LD structured data."""
+    chunks: list[str] = [plain_text]
+    for href in links:
+        low = href.lower().strip()
+        if low.startswith("mailto:"):
+            addr = unquote(href[7:].split("?", 1)[0]).strip()
+            if addr:
+                chunks.append(addr)
+        elif low.startswith("tel:"):
+            chunks.append(unquote(href[4:]).strip())
+    for ld in re.findall(r"""<script[^>]+type=["']application/ld\+json["'][^>]*>(.*?)</script>""", raw_html or "", re.I | re.S):
+        chunks.append(ld[:8000])
+    joined = " ".join(chunks)
+    return _extract_emails(joined), _extract_phone(joined)
+
+
 def _extract_terms_snippet(text: str) -> str:
     m = re.search(
         r"([^.!?]{0,90}(?:seller\s+financ|owner\s+financ|owner\s+will\s+carry|land\s+contract|carryback|terms\s+available|down\s+payment)[^.!?]{0,120})",
@@ -466,22 +483,32 @@ def inspect_listing_url(
     title = (hint_title or page_title or host or "Opportunity").strip()
     score, signals = score_seller_financing(combined)
 
-    # Check emails on listing page; if missing, try one contact/broker link on the same domain
-    emails = _extract_emails(combined)
-    if not emails and links:
+    # Extract emails & phone from visible text, mailto:/tel: hrefs, and JSON-LD; crawl contact/broker pages if missing
+    emails, phone = _extract_html_contacts(raw_html, links, combined)
+    if (not emails or not phone) and links:
+        crawled = 0
         for href in links:
+            if crawled >= 3:
+                break
             low = href.lower()
+            if low.startswith(("mailto:", "tel:", "javascript:", "#")):
+                continue
             if any(k in low for k in ("contact", "broker", "agent", "about", "inquir")):
                 target = urljoin(clean_url, href)
                 if (urlsplit(target).hostname or "").lower().removeprefix("www.") == host:
+                    crawled += 1
                     try:
                         r2 = client.get(target, headers={"User-Agent": _UA}, follow_redirects=True, timeout=10.0)
                         if r2.status_code < 400:
                             if not contact_form_url and re.search(r"<form\b", r2.text, re.I):
                                 contact_form_url = str(r2.url)
-                            _, txt2, _ = _strip_html(r2.text)
-                            emails = _extract_emails(txt2)
-                            if emails:
+                            _, txt2, links2 = _strip_html(r2.text)
+                            sub_emails, sub_phone = _extract_html_contacts(r2.text, links2, txt2)
+                            if sub_emails and not emails:
+                                emails = sub_emails
+                            if sub_phone and not phone:
+                                phone = sub_phone
+                            if emails and phone:
                                 break
                     except Exception:
                         pass
@@ -497,8 +524,6 @@ def inspect_listing_url(
         else:
             best_email = emails[0]
             email_status = "valid"
-
-    phone = _extract_phone(combined)
     price_m = _LABELED_PRICE_RE.search(combined) or _PRICE_RE.search(combined)
     asking_price = ("$" + price_m.group(1).strip()) if price_m else ""
     asking_num = parse_price_number(asking_price)

@@ -563,9 +563,11 @@ class AcquisitionsTestCase(unittest.TestCase):
         # 1. Labeled Asking Price must beat an earlier incidental dollar figure
         mock_client = MagicMock()
         sample_html = (
-            "<html><head><title>Michigan Auto Shop</title></head><body>"
+            "<html><head><title>Michigan Auto Shop</title>"
+            '<script type="application/ld+json">{"telephone":"231-555-0188"}</script></head><body>'
             "<p>Annual software subscription $1,200. Asking Price: $450,000. "
             "Cash Flow: $160,000. Owner financing available, 100% seller financing.</p>"
+            '<a href="mailto:broker@michiganauto.test?subject=Listing">Email Broker</a>'
             "<form action='/inquire'><input name='email'></form></body></html>"
         )
         mock_resp = MagicMock(status_code=200, text=sample_html, url="https://us.businessesforsale.com/us/test-auto.aspx", headers={"content-type": "text/html"})
@@ -576,6 +578,8 @@ class AcquisitionsTestCase(unittest.TestCase):
         self.assertEqual(deal["asking_price_num"], 450000)
         self.assertEqual(deal["cash_flow"], "$160,000")
         self.assertEqual(deal["zero_down"], 1)
+        self.assertEqual(deal["broker_email"], "broker@michiganauto.test")
+        self.assertEqual(deal["broker_phone"], "(231) 555-0188")
 
         # 2. Direct BusinessesForSale + Craigslist parsers extract real links cleanly
         bfs_resp = MagicMock(
