@@ -1,4 +1,4 @@
-"""24/7 Zero-Down Seller-Financing Acquisitions, Underwriting, LOI PDFs & Holding-Company UI (/acquisitions)."""
+"""24/7 Zero-Down Acquisitions, Off-Market Retiring Owners, Diligence Auditor, Seller-Note Treasury & Guardrails UI."""
 
 from __future__ import annotations
 
@@ -14,12 +14,15 @@ from flask import Blueprint, Response, jsonify, request
 
 from acquisitions import autopilot as acq_autopilot
 from acquisitions import browser_scraper as acq_browser
+from acquisitions import diligence as acq_diligence
 from acquisitions import documents as acq_docs
 from acquisitions import multichannel as acq_multi
 from acquisitions import notifier as acq_notifier
+from acquisitions import offmarket as acq_offmarket
 from acquisitions import pursuer as acq_pursuer
 from acquisitions import scanner as acq_scanner
 from acquisitions import store as acq_store
+from acquisitions import treasury as acq_treasury
 from acquisitions import underwriter as acq_uw
 from config import SMTP
 from webui.theme import EL_GRANDE_CSS, shell_close, shell_open
@@ -104,6 +107,9 @@ def _render_acquisitions_page(stage_filter: str = "", filter_mode: str = "") -> 
         stats = acq_store.summary_stats(conn)
         subs = acq_store.list_subsidiaries(conn)
         sub_sum = acq_store.subsidiary_summary(conn)
+        notes = acq_store.list_seller_notes(conn)
+        tsum = acq_treasury.treasury_summary(conn)
+        guardrails = acq_treasury.evaluate_guardrails(conn)
         deals = acq_store.list_deals(
             conn,
             stage=stage_filter or None,
@@ -111,6 +117,8 @@ def _render_acquisitions_page(stage_filter: str = "", filter_mode: str = "") -> 
             cash_flow_positive_only=(filter_mode == "cashflow"),
             limit=250,
         )
+        if filter_mode == "offmarket":
+            deals = [d for d in deals if str(d.get("platform") or "") == "off-market-direct"]
         runs = acq_store.recent_runs(conn, limit=12)
     finally:
         conn.close()
@@ -128,6 +136,9 @@ def _render_acquisitions_page(stage_filter: str = "", filter_mode: str = "") -> 
     auto_screen = _cfg("ACQ_AUTO_SCREEN_REPLY", "0") == "1"
     digest_enabled = _cfg("ACQ_DIGEST_ENABLED", "1") != "0"
     digest_hour = _cfg("ACQ_DIGEST_HOUR", "8")
+    offmarket_enabled = _cfg("ACQ_OFFMARKET_ENABLED", "0") == "1"
+    offmarket_niches = _cfg("ACQ_OFFMARKET_NICHES", ", ".join(acq_offmarket.DEFAULT_OFFMARKET_NICHES))
+    guardrails_enabled = _cfg("ACQ_GUARDRAILS_ENABLED", "1") != "0"
     max_price = _cfg("ACQ_MAX_PRICE", "")
     daily_cap = _cfg("ACQ_DAILY_SEND_CAP", "15")
     scan_hours = _cfg("ACQ_SCAN_INTERVAL_HOURS", "6")
@@ -142,14 +153,37 @@ def _render_acquisitions_page(stage_filter: str = "", filter_mode: str = "") -> 
     badge_bg = "#0c7c59" if enabled else "#c9031e"
     badge_txt = "24/7 AUTOPILOT RUNNING" if enabled else "PAUSED"
     smtp_note = (
-        "Connected email & IMAP inbox active — scanning brokerages, underwriting 0%-down cash flow, pursuing via email/SMS/forms, auto-answering screening bios, and alerting you immediately on YES/NO."
+        "Connected email & IMAP inbox active — scanning brokerages + off-market owners, underwriting 0%-down cash flow, pursuing via email/SMS/forms, guarding cash reserves, and alerting you on YES/NO."
         if smtp_ready
         else "Save your Gmail/SMTP email & App Password in Settings first so El Grande can send seller-financing inquiries and watch your inbox for YES/NO replies."
     )
 
+    # Management-by-Exception Guardrail Strip
+    if not guardrails:
+        guardrail_html = (
+            '<div style="padding:10px 14px;border-radius:8px;background:#0c7c59;border:1px solid rgba(255,255,255,.65);margin-bottom:14px;font-weight:700">'
+            '✓ ABSENTEE-OWNER GUARDRAILS: ALL CLEAR — No reserve, margin, seller-note, or balloon red lines tripped.'
+            '</div>'
+        )
+    else:
+        g_items = ""
+        for g in guardrails:
+            g_bg = "#c9031e" if g["severity"] == "critical" else ("#b45309" if g["severity"] == "warning" else "#005f5c")
+            g_items += (
+                f'<div style="padding:9px 12px;border-radius:7px;background:{g_bg};border:1px solid rgba(255,255,255,.55);margin-top:8px">'
+                f'<strong>[{html.escape(g["severity"].upper())}] {html.escape(g["title"])}</strong>'
+                f'<div style="font-size:12px;margin-top:3px">{html.escape(g["detail"])}</div></div>'
+            )
+        guardrail_html = (
+            f'<section style="background:#000;border:2px solid #c9031e;margin-bottom:16px">'
+            f'<h2 style="margin:0 0 6px;color:#fff">⚠ Management-by-Exception Guardrails ({len(guardrails)} Flagged)</h2>'
+            f'{g_items}</section>'
+        )
+
     tabs = [
         ("", "", f"All ({stats['total']})"),
         ("", "zero_down", f"★ Zero-Down Priority ({stats['zero_down']})"),
+        ("", "offmarket", "Direct Off-Market"),
         ("", "cashflow", f"$ Cash-Flow+ ({stats['cash_flow_positive']})"),
         ("interested", "", f"Ready for Paperwork ({stats['interested']})"),
         ("info_requested", "", f"Info / NDA ({stats['info_requested']})"),
@@ -179,6 +213,7 @@ def _render_acquisitions_page(stage_filter: str = "", filter_mode: str = "") -> 
         title = html.escape(str(d.get("title") or "Untitled listing"))
         url = str(d.get("listing_url") or "").strip()
         platform = html.escape(str(d.get("platform") or "brokerage"))
+        is_off = str(d.get("platform") or "") == "off-market-direct"
         asset_lbl = "Real Estate" if d.get("asset_type") == "real_estate" else "Business"
         price = html.escape(str(d.get("asking_price") or "—"))
         cf = html.escape(str(d.get("cash_flow") or ""))
@@ -242,6 +277,7 @@ def _render_acquisitions_page(stage_filter: str = "", filter_mode: str = "") -> 
             reply_cell += chan_html
 
         zd_badge = '<span style="display:inline-block;margin-left:6px;padding:3px 8px;border-radius:6px;font-size:11px;font-weight:900;background:#000000;color:#00c4bf;border:1px solid #00c4bf">★ ZERO-DOWN PRIORITY</span>' if d.get("zero_down") else ""
+        off_badge = '<span style="display:inline-block;margin-left:6px;padding:3px 8px;border-radius:6px;font-size:11px;font-weight:800;background:#111;color:#fde68a;border:1px solid #fde68a">OFF-MARKET DIRECT</span>' if is_off else ""
         cf_html = f'<div style="font-size:12px">CF/NOI: {cf}</div>' if cf else ""
         pmt_html = f'<div style="font-size:12px">0%-Down Note: <strong>${pmt:,}/mo</strong></div>' if pmt else ""
         net_sign = "+" if mnet >= 0 else "-"
@@ -253,7 +289,7 @@ def _render_acquisitions_page(stage_filter: str = "", filter_mode: str = "") -> 
         )
         rows_html += (
             f'<tr style="{row_highlight}">'
-            f'<td><span style="display:inline-block;padding:3px 8px;border-radius:6px;font-size:11px;font-weight:800;background:{b_color};color:#fff;border:1px solid rgba(255,255,255,.5)">{html.escape(b_label)}</span>{zd_badge}'
+            f'<td><span style="display:inline-block;padding:3px 8px;border-radius:6px;font-size:11px;font-weight:800;background:{b_color};color:#fff;border:1px solid rgba(255,255,255,.5)">{html.escape(b_label)}</span>{zd_badge}{off_badge}'
             f'<div style="margin-top:6px">{title_link}</div>'
             f'<div style="font-size:12px;opacity:.9">{asset_lbl} · {platform}{loc_html}</div>'
             f'{struct_html}</td>'
@@ -264,6 +300,7 @@ def _render_acquisitions_page(stage_filter: str = "", filter_mode: str = "") -> 
             f'<td>{contact_cell}</td>'
             f'<td>{reply_cell}</td>'
             f'<td><div style="display:flex;flex-wrap:wrap;gap:5px">'
+            f'<a class="btn" href="/acquisitions/deal/{did}/diligence" style="padding:5px 8px;font-size:11px;background:#000;border:1px solid #fff;color:#fff">Diligence</a>'
             f'<a class="btn" href="/acquisitions/deal/{did}/loi.pdf" style="padding:5px 8px;font-size:11px;background:#000;border:1px solid #00c4bf;color:#00c4bf">LOI PDF</a>'
             f"<button type='button' onclick=\"setStage({did},'under_contract')\" style='padding:5px 8px;font-size:11px;background:#1565c0'>Contract</button>"
             f"<button type='button' onclick=\"setStage({did},'interested')\" style='padding:5px 8px;font-size:11px;background:#0c7c59'>YES</button>"
@@ -274,7 +311,11 @@ def _render_acquisitions_page(stage_filter: str = "", filter_mode: str = "") -> 
         )
 
     if not rows_html:
-        rows_html = '<tr><td colspan="5" class="muted">No seller-financing opportunities in this view yet. Click <strong>Scan Brokerages &amp; Real Estate Now</strong> or paste listing URLs below.</td></tr>'
+        rows_html = '<tr><td colspan="5" class="muted">No seller-financing opportunities in this view yet. Click <strong>Scan Brokerages Now</strong>, <strong>Scan Off-Market Owners</strong>, or paste listing URLs below.</td></tr>'
+
+    sub_options = '<option value="">Unassigned / Parent Holding Co.</option>' + "".join(
+        f'<option value="{int(s["id"])}">{html.escape(s["name"])}</option>' for s in subs
+    )
 
     sub_rows = ""
     for s in subs:
@@ -293,7 +334,26 @@ def _render_acquisitions_page(stage_filter: str = "", filter_mode: str = "") -> 
             f"</tr>"
         )
     if not sub_rows:
-        sub_rows = '<tr><td colspan="7" class="muted">No subsidiaries logged yet. Add your existing operating businesses below so El Grande tracks total holding-company cash flow and recommends whether new targets should fold in or run standalone.</td></tr>'
+        sub_rows = '<tr><td colspan="7" class="muted">No subsidiaries logged yet. Add your operating companies below to track combined holding cash flow &amp; absentee-owner guardrails.</td></tr>'
+
+    note_rows = ""
+    for n in notes:
+        nid = int(n["id"])
+        st_lbl = "PAID OFF" if n["status"] == "paid_off" else f"Due Day {int(n['due_day'])}"
+        bal_note = f"Balloon: {html.escape(n['balloon_date'])}" if n.get("balloon_date") else "Fully amortizing"
+        sub_lbl = html.escape(n.get("subsidiary_name") or "Holding Co.")
+        pay_btn = f"<button type='button' onclick='payNote({nid})' style='padding:4px 8px;font-size:11px;background:#0c7c59'>Record Payment</button>" if n["status"] == "active" else ""
+        note_rows += (
+            f"<tr>"
+            f"<td><strong>{html.escape(n['deal_title'])}</strong><div style='font-size:12px;opacity:.9'>Seller: {html.escape(n['lender_name'])} · {sub_lbl}</div></td>"
+            f"<td><strong>${int(n['current_balance']):,}</strong><div style='font-size:11px'>Orig: ${int(n['original_principal']):,} @ {float(n['interest_rate_pct']):.2f}%</div></td>"
+            f"<td><strong>${int(n['monthly_payment']):,}/mo</strong><div style='font-size:11px'>{st_lbl} · {bal_note}</div></td>"
+            f"<td style='font-size:12px'>{html.escape(str(n.get('last_paid_at') or 'Not yet recorded')[:10])}</td>"
+            f"<td><div style='display:flex;gap:5px'>{pay_btn}<button type='button' onclick='deleteNote({nid})' style='padding:4px 8px;font-size:11px;background:#c9031e'>Remove</button></div></td>"
+            f"</tr>"
+        )
+    if not note_rows:
+        note_rows = '<tr><td colspan="5" class="muted">No active seller-carry notes logged yet. When you close a zero-down deal, log its promissory note here so El Grande tracks payments, balance payoff, and True Free Cash Flow.</td></tr>'
 
     run_rows = ""
     for r in runs:
@@ -310,13 +370,15 @@ def _render_acquisitions_page(stage_filter: str = "", filter_mode: str = "") -> 
         return " selected" if cond else ""
 
     browser_status = "Playwright/Chromium detected" if browser_ok else "HTTPX mode (install playwright+chromium for JS walls)"
+    fcf = int(tsum["true_free_cash_flow"])
+    fcf_bg = "#0c7c59" if fcf >= 0 else "#c9031e"
 
     body = (
         f"<!doctype html><html lang='en'><head><meta charset='utf-8'>"
         f"<meta name='viewport' content='width=device-width,initial-scale=1'>"
         f"<title>24/7 Zero-Down Acquisitions &amp; Holding Suite — El Grande</title>"
         f"<style>{EL_GRANDE_CSS}"
-        f".acq-grid{{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:14px}}"
+        f".acq-grid{{display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:14px}}"
         f".acq-field{{display:flex;flex-direction:column;gap:5px}}"
         f".acq-field label{{font-size:12px;font-weight:800;letter-spacing:.04em;text-transform:uppercase}}"
         f".acq-field input,.acq-field select,.acq-field textarea{{width:100%}}"
@@ -327,8 +389,9 @@ def _render_acquisitions_page(stage_filter: str = "", filter_mode: str = "") -> 
         + shell_open(
             "acquisitions",
             "24/7 Zero-Down Acquisitions & Holding Suite",
-            "Hunts zero-down &amp; seller-financed businesses/real estate 24/7, underwrites Day-1 cash flow (DSCR), generates 1-click LOI PDFs, pursues via Email + SMS + Broker Forms, auto-answers buyer-bio screening, and tracks Tomey General Company subsidiaries.",
+            "Brokerage + Off-Market Direct Owner Pipeline, Zero-Down DSCR Underwriting, 30-Day Diligence & Red-Flag Auditor, 1-Click LOI PDFs, Seller-Note Treasury & Absentee-Owner Guardrails.",
         )
+        + guardrail_html
         + f"""
 <section>
   <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:12px">
@@ -344,11 +407,12 @@ def _render_acquisitions_page(stage_filter: str = "", filter_mode: str = "") -> 
   <p id="acq-status" class="hint" style="margin-top:10px">{html.escape(smtp_note)}</p>
   <div class="acq-actions">
     <button type="button" onclick="runAction('/api/acquisitions/scan','Scanning business brokerages & real estate platforms…')">Scan Brokerages Now</button>
+    <button type="button" onclick="runAction('/api/acquisitions/offmarket-scan','Finding unlisted retiring local owners directly…')" style="background:#000;border:1px solid #fde68a;color:#fde68a">Scan Off-Market Owners</button>
     <button type="button" class="secondary" onclick="runAction('/api/acquisitions/check-replies','Checking inbox for YES/NO replies, auto-bio screening & alerts…')">Check Replies &amp; Alert Me</button>
-    <button type="button" class="secondary" onclick="runAction('/api/acquisitions/pursue','Sending prioritized zero-down & seller-financing emails…')">Send Queued Emails</button>
+    <button type="button" class="secondary" onclick="runAction('/api/acquisitions/pursue','Sending prioritized zero-down & off-market emails…')">Send Queued Emails</button>
     <button type="button" class="secondary" onclick="runAction('/api/acquisitions/multichannel','Running Twilio SMS & broker contact-form outreach…')">Run SMS &amp; Forms</button>
     <button type="button" class="secondary" onclick="runAction('/api/acquisitions/digest','Sending Daily Executive Brief…')">Send Daily Brief Now</button>
-    <a class="btn secondary" href="/acquisitions/buyer-profile.pdf" style="background:#000;border:1px solid #00c4bf;color:#00c4bf">Download Buyer Profile PDF</a>
+    <a class="btn secondary" href="/acquisitions/buyer-profile.pdf" style="background:#000;border:1px solid #00c4bf;color:#00c4bf">Buyer Profile PDF</a>
   </div>
 </section>
 
@@ -357,25 +421,57 @@ def _render_acquisitions_page(stage_filter: str = "", filter_mode: str = "") -> 
   <div class="card" style="background:#0c7c59"><strong>{stats['interested']}</strong>Ready for Paperwork (YES)</div>
   <div class="card" style="background:#005f5c"><strong>{stats['cash_flow_positive']}</strong>Day-1 Cash-Flow+</div>
   <div class="card"><strong>{stats['pursuing']}</strong>Pursuing</div>
-  <div class="card"><strong>{stats['queued']}</strong>Queued</div>
   <div class="card"><strong>{stats['sent_today']}</strong>Emails Today</div>
-  <div class="card" style="background:#000000;border:1px solid #fff"><strong>${sub_sum['monthly_net']:,}/mo</strong>Subsidiaries Net ({sub_sum['count']})</div>
+  <div class="card" style="background:{fcf_bg};border:1px solid #fff"><strong>{'+' if fcf >= 0 else '-'}${abs(fcf):,}/mo</strong>True Free Cash Flow</div>
 </div>
 
 <section>
-  <h2>Opportunities, Zero-Down Underwriting &amp; LOI Packets</h2>
+  <h2>Opportunities, Zero-Down Underwriting, Diligence &amp; LOI Packets</h2>
   <div style="display:flex;flex-wrap:wrap;gap:8px;margin-bottom:14px">{filter_html}</div>
   <div style="overflow-x:auto">
     <table class="acq-table">
-      <thead><tr><th>Opportunity &amp; Structure Advisor</th><th>0%-Down Underwriting &amp; Score</th><th>Broker Contact</th><th>Replies &amp; Channels</th><th>Actions</th></tr></thead>
+      <thead><tr><th>Opportunity &amp; Structure Advisor</th><th>0%-Down Underwriting &amp; Score</th><th>Contact</th><th>Replies &amp; Channels</th><th>Actions</th></tr></thead>
       <tbody>{rows_html}</tbody>
     </table>
   </div>
 </section>
 
 <section>
-  <h2>Tomey General Company LLC — Subsidiaries &amp; Holding Health</h2>
-  <p class="hint">Track every operating company under Tomey General Company LLC. El Grande uses this ledger to calculate combined holding-company cash flow and recommend whether each new acquisition should <strong>fold into a matching subsidiary</strong> or <strong>run as a standalone ring-fenced LLC</strong>.</p>
+  <h2>Holding-Company Seller-Note Ledger &amp; Cash-Sweep Treasury</h2>
+  <p class="hint">Track every closed seller-financed note alongside your subsidiaries. El Grande calculates <strong>True Free Cash Flow After All Seller Notes</strong> and triggers absentee-owner red-line alerts 7 days before payments or 180 days before balloons.</p>
+  <div class="cards" style="margin:10px 0 14px">
+    <div class="card"><strong>${tsum['subsidiary_net_monthly']:,}/mo</strong>Subsidiaries Net</div>
+    <div class="card" style="background:#b45309"><strong>-${tsum['monthly_notes_total']:,}/mo</strong>Active Seller Notes ({tsum['active_notes_count']})</div>
+    <div class="card" style="background:{fcf_bg};border:2px solid #fff"><strong>{'+' if fcf >= 0 else '-'}${abs(fcf):,}/mo</strong>True Free Cash Flow</div>
+    <div class="card"><strong>${tsum['total_note_balance']:,}</strong>Total Note Balance</div>
+    <div class="card"><strong>{tsum['note_reserve_months']:.1f} mo</strong>Note Reserve Buffer</div>
+  </div>
+  <div style="overflow-x:auto;margin-bottom:14px">
+    <table class="acq-table">
+      <thead><tr><th>Acquired Asset / Seller</th><th>Balance &amp; Rate</th><th>Monthly Payment &amp; Due</th><th>Last Paid</th><th>Actions</th></tr></thead>
+      <tbody>{note_rows}</tbody>
+    </table>
+  </div>
+  <form id="note-form" onsubmit="saveNote(event)">
+    <div class="acq-grid">
+      <div class="acq-field"><label>Acquired Business / Property</label><input name="deal_title" required placeholder="Midwest Storage 42 Units"></div>
+      <div class="acq-field"><label>Seller / Note Holder Name</label><input name="lender_name" required placeholder="John Smith"></div>
+      <div class="acq-field"><label>Linked Subsidiary</label><select name="subsidiary_id">{sub_options}</select></div>
+      <div class="acq-field"><label>Original Note Principal ($)</label><input name="original_principal" required placeholder="450000"></div>
+      <div class="acq-field"><label>Interest Rate (%)</label><input name="interest_rate_pct" value="7.0"></div>
+      <div class="acq-field"><label>Monthly Payment ($ — blank auto-calc)</label><input name="monthly_payment" placeholder="5225"></div>
+      <div class="acq-field"><label>Due Day (1-28)</label><input name="due_day" type="number" min="1" max="28" value="1"></div>
+      <div class="acq-field"><label>Balloon Date (YYYY-MM-DD, opt)</label><input name="balloon_date" placeholder="2031-06-01"></div>
+    </div>
+    <div class="acq-actions">
+      <button type="submit">Add Active Seller Note</button>
+      <span id="note-msg" class="hint"></span>
+    </div>
+  </form>
+</section>
+
+<section>
+  <h2>Tomey General Company LLC — Subsidiaries &amp; Autonomy Scorecard</h2>
   <div class="cards" style="margin:10px 0 14px">
     <div class="card"><strong>{sub_sum['count']}</strong>Active Subsidiaries</div>
     <div class="card"><strong>${sub_sum['monthly_revenue']:,}</strong>Combined Revenue / mo</div>
@@ -392,7 +488,7 @@ def _render_acquisitions_page(stage_filter: str = "", filter_mode: str = "") -> 
   <form id="sub-form" onsubmit="saveSub(event)">
     <div class="acq-grid">
       <div class="acq-field"><label>Subsidiary Name</label><input name="name" required placeholder="All By DeVoll LLC"></div>
-      <div class="acq-field"><label>Industry / Trade</label><input name="industry" placeholder="Mobile Mechanic, Hauling, Storage"></div>
+      <div class="acq-field"><label>Industry / Trade</label><input name="industry" placeholder="Mobile Mechanic, Publishing, Storage"></div>
       <div class="acq-field"><label>Monthly Revenue ($)</label><input name="monthly_revenue" placeholder="12000"></div>
       <div class="acq-field"><label>Monthly Expenses ($)</label><input name="monthly_expenses" placeholder="6500"></div>
       <div class="acq-field"><label>Cash Reserve ($)</label><input name="cash_reserve" placeholder="15000"></div>
@@ -407,116 +503,88 @@ def _render_acquisitions_page(stage_filter: str = "", filter_mode: str = "") -> 
 </section>
 
 <section>
-  <h2>Target Criteria, Underwriting, Multi-Channel &amp; Daily Brief Settings</h2>
+  <h2>Target Criteria, Off-Market, Underwriting, Multi-Channel &amp; Guardrail Settings</h2>
   <form id="acq-settings-form" onsubmit="saveSettings(event)">
     <div class="acq-grid">
-      <div class="acq-field">
-        <label for="acq-regions">Target Regions / States</label>
-        <input id="acq-regions" name="regions" value="{html.escape(regions)}" placeholder="Michigan, Midwest">
-      </div>
-      <div class="acq-field">
-        <label for="acq-focus">Asset Focus</label>
-        <select id="acq-focus" name="asset_focus">
+      <div class="acq-field"><label>Target Regions / States</label><input name="regions" value="{html.escape(regions)}"></div>
+      <div class="acq-field"><label>Asset Focus</label>
+        <select name="asset_focus">
           <option value="both"{_sel(asset_focus == "both")}>Businesses + Real Estate</option>
           <option value="business"{_sel(asset_focus == "business")}>Businesses Only</option>
           <option value="real_estate"{_sel(asset_focus == "real_estate")}>Real Estate Only</option>
         </select>
       </div>
-      <div class="acq-field">
-        <label for="acq-zd-mode">Financing Priority Filter</label>
-        <select id="acq-zd-mode" name="zero_down_only">
+      <div class="acq-field"><label>Financing Priority Filter</label>
+        <select name="zero_down_only">
           <option value="0"{_sel(not zero_down_only)}>Zero-Down Priority First, Then Seller Financing</option>
           <option value="1"{_sel(zero_down_only)}>Strict Zero-Down / 100% Seller Financing ONLY</option>
         </select>
       </div>
-      <div class="acq-field">
-        <label for="acq-skip-over">Underwriting Trap Filter</label>
-        <select id="acq-skip-over" name="skip_overpriced">
+      <div class="acq-field"><label>Off-Market Retiring Owner Engine</label>
+        <select name="offmarket_enabled">
+          <option value="0"{_sel(not offmarket_enabled)}>Manual Scan Only</option>
+          <option value="1"{_sel(offmarket_enabled)}>Auto-Hunt Off-Market Owners 24/7</option>
+        </select>
+      </div>
+      <div class="acq-field"><label>Off-Market Target Niches</label><input name="offmarket_niches" value="{html.escape(offmarket_niches)}"></div>
+      <div class="acq-field"><label>Absentee-Owner Guardrail Alerts</label>
+        <select name="guardrails_enabled">
+          <option value="1"{_sel(guardrails_enabled)}>Enabled (Email/Push Only on Red Lines)</option>
+          <option value="0"{_sel(not guardrails_enabled)}>Dashboard Only</option>
+        </select>
+      </div>
+      <div class="acq-field"><label>Underwriting Trap Filter</label>
+        <select name="skip_overpriced">
           <option value="0"{_sel(not skip_overpriced)}>Flag Overpriced Deals (Still Allow Pursuit)</option>
           <option value="1"{_sel(skip_overpriced)}>Auto-Skip Overpriced Deals (DSCR &lt; 1.0)</option>
         </select>
       </div>
-      <div class="acq-field">
-        <label for="acq-rate">0%-Down Note Rate (%)</label>
-        <input id="acq-rate" name="note_rate" value="{html.escape(note_rate)}" placeholder="7.0">
-      </div>
-      <div class="acq-field">
-        <label for="acq-years">0%-Down Note Term (Years)</label>
-        <input id="acq-years" name="note_years" type="number" min="1" max="30" value="{html.escape(note_years)}">
-      </div>
-      <div class="acq-field">
-        <label for="acq-max-price">Max Asking Price (USD)</label>
-        <input id="acq-max-price" name="max_price" value="{html.escape(max_price)}" placeholder="750000">
-      </div>
-      <div class="acq-field">
-        <label for="acq-cap">Daily Email Cap</label>
-        <input id="acq-cap" name="daily_cap" type="number" min="1" max="100" value="{html.escape(daily_cap)}">
-      </div>
-      <div class="acq-field">
-        <label for="acq-interval">Auto-Scan Every (Hours)</label>
-        <input id="acq-interval" name="scan_hours" type="number" min="1" max="72" value="{html.escape(scan_hours)}">
-      </div>
-      <div class="acq-field">
-        <label for="acq-browser">Browser Scraper ({html.escape(browser_status)})</label>
-        <select id="acq-browser" name="browser_scrape">
+      <div class="acq-field"><label>0%-Down Note Rate (%)</label><input name="note_rate" value="{html.escape(note_rate)}"></div>
+      <div class="acq-field"><label>0%-Down Note Term (Years)</label><input name="note_years" type="number" min="1" max="30" value="{html.escape(note_years)}"></div>
+      <div class="acq-field"><label>Max Asking Price (USD)</label><input name="max_price" value="{html.escape(max_price)}"></div>
+      <div class="acq-field"><label>Daily Email Cap</label><input name="daily_cap" type="number" min="1" max="100" value="{html.escape(daily_cap)}"></div>
+      <div class="acq-field"><label>Auto-Scan Every (Hours)</label><input name="scan_hours" type="number" min="1" max="72" value="{html.escape(scan_hours)}"></div>
+      <div class="acq-field"><label>Browser Scraper ({html.escape(browser_status)})</label>
+        <select name="browser_scrape">
           <option value="0"{_sel(not browser_enabled)}>Fast HTTPX + Auto-Fallback</option>
           <option value="1"{_sel(browser_enabled)}>Prefer Headless Chromium / Playwright</option>
         </select>
       </div>
-      <div class="acq-field">
-        <label for="acq-sms">Twilio SMS Follow-Ups</label>
-        <select id="acq-sms" name="sms_enabled">
+      <div class="acq-field"><label>Twilio SMS Follow-Ups</label>
+        <select name="sms_enabled">
           <option value="0"{_sel(not sms_enabled)}>Off (Email Only)</option>
           <option value="1"{_sel(sms_enabled)}>Enabled (Uses Settings Twilio)</option>
         </select>
       </div>
-      <div class="acq-field">
-        <label for="acq-forms">Auto Broker Contact Forms</label>
-        <select id="acq-forms" name="form_submit">
+      <div class="acq-field"><label>Auto Broker Contact Forms</label>
+        <select name="form_submit">
           <option value="0"{_sel(not form_enabled)}>Off</option>
           <option value="1"{_sel(form_enabled)}>Enabled (Non-CAPTCHA Forms Only)</option>
         </select>
       </div>
-      <div class="acq-field">
-        <label for="acq-autoscreen">Auto-Answer Buyer-Bio Screening</label>
-        <select id="acq-autoscreen" name="auto_screen">
+      <div class="acq-field"><label>Auto-Answer Buyer-Bio Screening</label>
+        <select name="auto_screen">
           <option value="0"{_sel(not auto_screen)}>Off (Alert Only)</option>
           <option value="1"{_sel(auto_screen)}>Enabled (Auto-Send Buyer Bio + Alert)</option>
         </select>
       </div>
-      <div class="acq-field">
-        <label for="acq-digest">Daily Executive Owner Brief</label>
-        <select id="acq-digest" name="digest_enabled">
+      <div class="acq-field"><label>Daily Executive Owner Brief</label>
+        <select name="digest_enabled">
           <option value="1"{_sel(digest_enabled)}>Enabled (Once Daily)</option>
           <option value="0"{_sel(not digest_enabled)}>Off</option>
         </select>
       </div>
-      <div class="acq-field">
-        <label for="acq-digest-hour">Daily Brief Hour (0-23 Local)</label>
-        <input id="acq-digest-hour" name="digest_hour" type="number" min="0" max="23" value="{html.escape(digest_hour)}">
-      </div>
-      <div class="acq-field">
-        <label for="acq-alert-email">Instant YES/NO &amp; Brief Email</label>
-        <input id="acq-alert-email" name="alert_email" type="email" value="{html.escape(alert_email)}" placeholder="your@email.com">
-      </div>
-      <div class="acq-field">
-        <label for="acq-push-url">Optional Phone Push URL (ntfy.sh)</label>
-        <input id="acq-push-url" name="push_url" value="{html.escape(push_url)}" placeholder="https://ntfy.sh/tomey-acquisitions">
-      </div>
+      <div class="acq-field"><label>Daily Brief Hour (0-23 Local)</label><input name="digest_hour" type="number" min="0" max="23" value="{html.escape(digest_hour)}"></div>
+      <div class="acq-field"><label>Instant YES/NO &amp; Brief Email</label><input name="alert_email" type="email" value="{html.escape(alert_email)}"></div>
+      <div class="acq-field"><label>Optional Phone Push URL (ntfy.sh)</label><input name="push_url" value="{html.escape(push_url)}"></div>
     </div>
     <div class="acq-grid" style="margin-top:12px">
-      <div class="acq-field">
-        <label for="acq-brokerages">Extra Brokerage / Listing Pages (1 URL per line)</label>
-        <textarea id="acq-brokerages" name="brokerage_urls" rows="3">{html.escape(brokerage_urls)}</textarea>
-      </div>
-      <div class="acq-field">
-        <label for="acq-queries">Custom Search Queries (1 per line)</label>
-        <textarea id="acq-queries" name="custom_queries" rows="3">{html.escape(custom_queries)}</textarea>
-      </div>
+      <div class="acq-field"><label>Extra Brokerage / Listing Pages (1 URL per line)</label><textarea name="brokerage_urls" rows="3">{html.escape(brokerage_urls)}</textarea></div>
+      <div class="acq-field"><label>Custom Search Queries (1 per line)</label><textarea name="custom_queries" rows="3">{html.escape(custom_queries)}</textarea></div>
     </div>
     <div class="acq-field" style="margin-top:12px">
-      <label for="acq-template">Zero-Down / Seller-Financing Inquiry Email Template</label>
-      <textarea id="acq-template" name="offer_template" rows="7">{html.escape(offer_template)}</textarea>
+      <label>Zero-Down / Seller-Financing Inquiry Email Template</label>
+      <textarea name="offer_template" rows="7">{html.escape(offer_template)}</textarea>
     </div>
     <div class="acq-actions">
       <button type="submit">Save All Acquisition Settings &amp; Re-Underwrite Deals</button>
@@ -561,7 +629,6 @@ async function toggleAutopilot(enable) {{
     st.textContent = d.message || (d.enabled ? '24/7 Acquisitions running.' : '24/7 Acquisitions paused.');
   }} catch (e) {{ st.textContent = 'Error: ' + e.message; }}
 }}
-
 async function runAction(url, label) {{
   const st = document.getElementById('acq-status');
   st.textContent = label;
@@ -573,7 +640,6 @@ async function runAction(url, label) {{
     setTimeout(() => location.reload(), 900);
   }} catch (e) {{ st.textContent = 'Error: ' + e.message; }}
 }}
-
 async function saveSettings(ev) {{
   ev.preventDefault();
   const msg = document.getElementById('acq-save-msg');
@@ -589,28 +655,34 @@ async function saveSettings(ev) {{
     setTimeout(() => location.reload(), 700);
   }} catch (e) {{ msg.textContent = 'Error: ' + e.message; }}
 }}
-
 async function saveSub(ev) {{
   ev.preventDefault();
   const msg = document.getElementById('sub-msg');
-  msg.textContent = 'Saving subsidiary…';
   const payload = Object.fromEntries(new FormData(ev.target).entries());
-  try {{
-    const r = await fetch('/api/acquisitions/subsidiaries', {{
-      method: 'POST', headers: {{'Content-Type': 'application/json'}}, body: JSON.stringify(payload)
-    }});
-    const d = await r.json();
-    if (!r.ok) throw new Error(d.error || 'Save failed.');
-    msg.textContent = 'Subsidiary saved!';
-    setTimeout(() => location.reload(), 500);
-  }} catch (e) {{ msg.textContent = 'Error: ' + e.message; }}
+  const r = await fetch('/api/acquisitions/subsidiaries', {{method: 'POST', headers: {{'Content-Type': 'application/json'}}, body: JSON.stringify(payload)}});
+  const d = await r.json();
+  msg.textContent = r.ok ? 'Subsidiary saved!' : ('Error: ' + (d.error || 'failed'));
+  if (r.ok) setTimeout(() => location.reload(), 500);
 }}
-
 async function deleteSub(id) {{
-  const r = await fetch('/api/acquisitions/subsidiaries/' + id + '/delete', {{method: 'POST'}});
+  if ((await fetch('/api/acquisitions/subsidiaries/' + id + '/delete', {{method: 'POST'}})).ok) location.reload();
+}}
+async function saveNote(ev) {{
+  ev.preventDefault();
+  const msg = document.getElementById('note-msg');
+  const payload = Object.fromEntries(new FormData(ev.target).entries());
+  const r = await fetch('/api/acquisitions/notes', {{method: 'POST', headers: {{'Content-Type': 'application/json'}}, body: JSON.stringify(payload)}});
+  const d = await r.json();
+  msg.textContent = r.ok ? 'Seller note saved!' : ('Error: ' + (d.error || 'failed'));
+  if (r.ok) setTimeout(() => location.reload(), 500);
+}}
+async function payNote(id) {{
+  const r = await fetch('/api/acquisitions/notes/' + id + '/pay', {{method: 'POST'}});
   if (r.ok) location.reload();
 }}
-
+async function deleteNote(id) {{
+  if ((await fetch('/api/acquisitions/notes/' + id + '/delete', {{method: 'POST'}})).ok) location.reload();
+}}
 async function importDeals() {{
   const box = document.getElementById('acq-import-text');
   const msg = document.getElementById('acq-import-msg');
@@ -627,12 +699,10 @@ async function importDeals() {{
     setTimeout(() => location.reload(), 900);
   }} catch (e) {{ msg.textContent = 'Error: ' + e.message; }}
 }}
-
 async function setStage(dealId, stage) {{
-  const r = await fetch('/api/acquisitions/deal/' + dealId + '/stage', {{
+  if ((await fetch('/api/acquisitions/deal/' + dealId + '/stage', {{
     method: 'POST', headers: {{'Content-Type': 'application/json'}}, body: JSON.stringify({{stage}})
-  }});
-  if (r.ok) location.reload();
+  }})).ok) location.reload();
 }}
 </script>
 """
@@ -642,11 +712,170 @@ async function setStage(dealId, stage) {{
     return body
 
 
+def _render_diligence_page(deal_id: int) -> str | None:
+    conn = acq_store.connect()
+    try:
+        deal = acq_store.get_deal(conn, deal_id)
+        if not deal:
+            return None
+        items = acq_store.ensure_diligence_checklist(conn, deal_id)
+        audit = acq_store.latest_audit(conn, deal_id)
+    finally:
+        conn.close()
+
+    done_n = sum(1 for it in items if it["status"] == "done")
+    rows = ""
+    for it in items:
+        key = html.escape(it["item_key"])
+        st = it["status"]
+        col = "#0c7c59" if st == "done" else ("#c9031e" if st == "flagged" else "#1f2937")
+        rows += (
+            f"<tr>"
+            f"<td><span style='padding:3px 8px;border-radius:5px;font-size:11px;font-weight:800;background:{col};color:#fff'>{html.escape(st.upper())}</span></td>"
+            f"<td><strong>{html.escape(it['label'])}</strong></td>"
+            f"<td><div style='display:flex;gap:6px'>"
+            f"<button type='button' onclick=\"setItem('{key}','done')\" style='padding:5px 9px;font-size:12px;background:#0c7c59'>Done</button>"
+            f"<button type='button' onclick=\"setItem('{key}','flagged')\" style='padding:5px 9px;font-size:12px;background:#c9031e'>Flag</button>"
+            f"<button type='button' onclick=\"setItem('{key}','open')\" style='padding:5px 9px;font-size:12px;background:#007a76'>Open</button>"
+            f"</div></td></tr>"
+        )
+
+    audit_html = '<p class="muted">No financial document audited yet. Upload a P&amp;L, tax return summary, or rent roll (TXT/CSV/PDF) or paste financial notes below.</p>'
+    if audit:
+        v = audit["verdict"]
+        vcol = "#0c7c59" if v == "PASS" else ("#b45309" if v == "CAUTION" else "#c9031e")
+        rf_li = "".join(f"<li>{html.escape(x)}</li>" for x in audit.get("red_flags", [])) or "<li>None detected.</li>"
+        pos_li = "".join(f"<li>{html.escape(x)}</li>" for x in audit.get("positives", [])) or "<li>—</li>"
+        audit_html = (
+            f'<div style="padding:12px;border-radius:8px;background:rgba(0,0,0,.45);border:2px solid {vcol}">'
+            f'<span style="padding:4px 10px;border-radius:6px;background:{vcol};color:#fff;font-weight:900;font-size:12px">{html.escape(v)} · Risk Score {int(audit["risk_score"])}/100</span>'
+            f'<span style="margin-left:10px;font-size:12px;opacity:.9">Source: {html.escape(audit.get("source_name") or "Pasted financials")} ({html.escape(str(audit.get("created_at") or ""))})</span>'
+            f'<div style="margin-top:10px"><strong>Red Flags &amp; Watch-Outs:</strong><ul style="margin:4px 0 8px 18px">{rf_li}</ul></div>'
+            f'<div><strong>Strengths:</strong><ul style="margin:4px 0 0 18px">{pos_li}</ul></div></div>'
+        )
+
+    return (
+        f"<!doctype html><html lang='en'><head><meta charset='utf-8'>"
+        f"<meta name='viewport' content='width=device-width,initial-scale=1'>"
+        f"<title>Due Diligence &amp; Red-Flag Audit — {html.escape(deal['title'])}</title>"
+        f"<style>{EL_GRANDE_CSS}.acq-table{{width:100%;border-collapse:collapse}}.acq-table th,.acq-table td{{padding:10px;border-bottom:1px solid rgba(255,255,255,.32);text-align:left;font-size:13px}}</style></head><body>"
+        + shell_open(
+            "acquisitions",
+            f"Due Diligence Room: {deal['title']}",
+            f"Asking: {html.escape(deal.get('asking_price') or 'N/A')} · 0%-Down DSCR: {float(deal.get('dscr') or 0):.2f}x · Checklist: {done_n}/{len(items)} Complete",
+        )
+        + f"""
+<div style="display:flex;flex-wrap:wrap;gap:10px;margin-bottom:14px">
+  <a class="btn secondary" href="/acquisitions">← Back to Acquisitions</a>
+  <a class="btn" href="/acquisitions/deal/{deal_id}/loi.pdf" style="background:#000;border:1px solid #00c4bf;color:#00c4bf">Download LOI PDF</a>
+</div>
+
+<section>
+  <h2>Financial Red-Flag Auditor (Drop P&amp;L, Rent Roll, or CIM Text)</h2>
+  {audit_html}
+  <form id="audit-form" onsubmit="runAudit(event)" style="margin-top:14px">
+    <div style="margin-bottom:10px">
+      <label style="display:block;font-weight:800;font-size:12px;margin-bottom:5px">UPLOAD FINANCIAL DOCUMENT (TXT, CSV, OR PDF)</label>
+      <input type="file" id="audit-file" name="file" accept=".txt,.csv,.pdf">
+    </div>
+    <div style="margin-bottom:10px">
+      <label style="display:block;font-weight:800;font-size:12px;margin-bottom:5px">OR PASTE P&amp;L / TAX SUMMARY / LEASE / BROKER NOTES</label>
+      <textarea id="audit-text" name="text" rows="5" style="width:100%" placeholder="Paste 2024/2025 revenue, lease expiration, customer breakdown, liens, or owner hours…"></textarea>
+    </div>
+    <button type="submit">Run Red-Flag Financial Audit</button>
+    <span id="audit-msg" class="hint" style="margin-left:10px"></span>
+  </form>
+</section>
+
+<section>
+  <h2>30-Day Pre-Closing Checklist ({done_n}/{len(items)} Done)</h2>
+  <table class="acq-table">
+    <thead><tr><th>Status</th><th>Checklist Item</th><th>Update</th></tr></thead>
+    <tbody>{rows}</tbody>
+  </table>
+</section>
+
+<script>
+async function setItem(key, status) {{
+  const r = await fetch('/api/acquisitions/deal/{deal_id}/diligence', {{
+    method: 'POST', headers: {{'Content-Type': 'application/json'}}, body: JSON.stringify({{item_key: key, status}})
+  }});
+  if (r.ok) location.reload();
+}}
+async function runAudit(ev) {{
+  ev.preventDefault();
+  const msg = document.getElementById('audit-msg');
+  msg.textContent = 'Auditing financials & checking for deal-breakers…';
+  const fd = new FormData(ev.target);
+  const r = await fetch('/api/acquisitions/deal/{deal_id}/audit', {{method: 'POST', body: fd}});
+  const d = await r.json();
+  if (!r.ok) {{ msg.textContent = 'Error: ' + (d.error || 'Audit failed'); return; }}
+  msg.textContent = 'Audit complete: ' + d.audit.verdict + ' (Risk ' + d.audit.risk_score + '/100)';
+  setTimeout(() => location.reload(), 600);
+}}
+</script>
+"""
+        + shell_close()
+        + "</body></html>"
+    )
+
+
 @bp.route("/acquisitions")
 def acquisitions_page():
     stage = (request.args.get("stage") or "").strip().lower()
     fmode = (request.args.get("filter") or "").strip().lower()
     return Response(_render_acquisitions_page(stage_filter=stage, filter_mode=fmode), mimetype="text/html")
+
+
+@bp.route("/acquisitions/deal/<int:deal_id>/diligence")
+def acquisitions_diligence_page(deal_id: int):
+    rendered = _render_diligence_page(deal_id)
+    if rendered is None:
+        return jsonify({"ok": False, "error": "Deal not found"}), 404
+    return Response(rendered, mimetype="text/html")
+
+
+@bp.route("/api/acquisitions/deal/<int:deal_id>/diligence", methods=["GET", "POST"])
+def acquisitions_deal_diligence_api(deal_id: int):
+    conn = acq_store.connect()
+    try:
+        if request.method == "POST":
+            data = request.get_json(silent=True) or {}
+            acq_store.ensure_diligence_checklist(conn, deal_id)
+            acq_store.set_diligence_item_status(
+                conn, deal_id, str(data.get("item_key") or ""), str(data.get("status") or "open"), str(data.get("note") or "")
+            )
+        items = acq_store.ensure_diligence_checklist(conn, deal_id)
+        return jsonify({"ok": True, "items": items})
+    finally:
+        conn.close()
+
+
+@bp.route("/api/acquisitions/deal/<int:deal_id>/audit", methods=["POST"])
+def acquisitions_deal_audit_api(deal_id: int):
+    conn = acq_store.connect()
+    try:
+        deal = acq_store.get_deal(conn, deal_id)
+        if not deal:
+            return jsonify({"ok": False, "error": "Deal not found"}), 404
+        raw_text = ""
+        source_name = "Pasted notes"
+        if request.content_type and "multipart/form-data" in request.content_type:
+            raw_text = str(request.form.get("text") or "").strip()
+            up = request.files.get("file")
+            if up and up.filename:
+                source_name = up.filename
+                file_text = acq_diligence.extract_text_from_upload(up.filename, up.read())
+                raw_text = (file_text + "\n" + raw_text).strip()
+        else:
+            data = request.get_json(silent=True) or {}
+            raw_text = str(data.get("text") or "").strip()
+            source_name = str(data.get("source_name") or "Pasted notes")
+        audit = acq_diligence.audit_financial_text(deal, raw_text)
+        acq_store.save_audit(conn, deal_id, audit, source_name=source_name)
+        return jsonify({"ok": True, "audit": audit})
+    finally:
+        conn.close()
 
 
 @bp.route("/acquisitions/deal/<int:deal_id>/loi.pdf")
@@ -659,21 +888,13 @@ def acquisitions_loi_pdf(deal_id: int):
     if not deal:
         return jsonify({"ok": False, "error": "Deal not found"}), 404
     pdf_bytes, filename, _ = acq_docs.generate_loi_pdf(deal)
-    return Response(
-        pdf_bytes,
-        mimetype="application/pdf",
-        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
-    )
+    return Response(pdf_bytes, mimetype="application/pdf", headers={"Content-Disposition": f'attachment; filename="{filename}"'})
 
 
 @bp.route("/acquisitions/buyer-profile.pdf")
 def acquisitions_buyer_profile_pdf():
     pdf_bytes, filename, _ = acq_docs.generate_buyer_profile_pdf()
-    return Response(
-        pdf_bytes,
-        mimetype="application/pdf",
-        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
-    )
+    return Response(pdf_bytes, mimetype="application/pdf", headers={"Content-Disposition": f'attachment; filename="{filename}"'})
 
 
 @bp.route("/api/acquisitions/summary")
@@ -681,18 +902,21 @@ def acquisitions_summary():
     conn = acq_store.connect()
     try:
         stats = acq_store.summary_stats(conn)
+        tsum = acq_treasury.treasury_summary(conn)
     finally:
         conn.close()
-    return jsonify({"ok": True, "enabled": _cfg("ACQ_AUTOPILOT_ENABLED", "0") == "1", "stats": stats})
+    return jsonify({"ok": True, "enabled": _cfg("ACQ_AUTOPILOT_ENABLED", "0") == "1", "stats": stats, "treasury": tsum})
 
 
 @bp.route("/api/acquisitions/companion")
 def acquisitions_companion_feed():
-    """Ultra-lightweight read-only status feed for KaiOS / mobile companion viewers."""
+    """Ultra-lightweight read-only status feed for KaiOS flip-phone companion viewer."""
     conn = acq_store.connect()
     try:
         stats = acq_store.summary_stats(conn)
         subs = acq_store.subsidiary_summary(conn)
+        tsum = acq_treasury.treasury_summary(conn)
+        guardrails = acq_treasury.evaluate_guardrails(conn)
         ready = acq_store.list_deals(conn, stage="interested", limit=8)
         runs = acq_store.recent_runs(conn, limit=6)
     finally:
@@ -713,6 +937,16 @@ def acquisitions_companion_feed():
             "forms_submitted": stats["forms_submitted"],
         },
         "subsidiaries": subs,
+        "treasury": {
+            "active_notes": tsum["active_notes_count"],
+            "monthly_notes_total": tsum["monthly_notes_total"],
+            "true_free_cash_flow": tsum["true_free_cash_flow"],
+            "total_note_balance": tsum["total_note_balance"],
+            "note_reserve_months": tsum["note_reserve_months"],
+        },
+        "guardrails": [
+            {"severity": g["severity"], "title": g["title"][:90]} for g in guardrails[:6]
+        ],
         "ready_deals": [
             {
                 "id": d["id"],
@@ -772,7 +1006,7 @@ def acquisitions_toggle_autopilot():
         return jsonify({
             "ok": True,
             "enabled": True,
-            "message": "24/7 Acquisition Autopilot is ACTIVE — scanning brokerages, underwriting zero-down cash flow, pursuing deals, and watching your inbox every 15 minutes.",
+            "message": "24/7 Acquisition Autopilot is ACTIVE — scanning brokerages + off-market owners, underwriting zero-down cash flow, watching guardrails & replies every 15 minutes.",
         })
     return jsonify({"ok": True, "enabled": False, "message": "24/7 Acquisition Autopilot paused. Existing deals and replies remain saved."})
 
@@ -795,6 +1029,7 @@ def acquisitions_save_settings():
     digest_hour = str(max(0, min(23, int(str(data.get("digest_hour", "8") or "8")))))
     brokerage_urls = _sanitize_env_line(data.get("brokerage_urls", ""), sep="; ")
     custom_queries = _sanitize_env_line(data.get("custom_queries", ""), sep="; ")
+    offmarket_niches = _sanitize_env_line(data.get("offmarket_niches", ""), sep=", ")
     alert_email = str(data.get("alert_email", "") or "").strip()
     push_url = str(data.get("push_url", "") or "").strip()
     if push_url and not push_url.startswith(("http://", "https://")):
@@ -811,6 +1046,9 @@ def acquisitions_save_settings():
         "ACQ_REGIONS": regions or "Michigan, Midwest",
         "ACQ_ASSET_FOCUS": asset_focus,
         "ACQ_ZERO_DOWN_ONLY": _flag("zero_down_only", "0"),
+        "ACQ_OFFMARKET_ENABLED": _flag("offmarket_enabled", "0"),
+        "ACQ_OFFMARKET_NICHES": offmarket_niches,
+        "ACQ_GUARDRAILS_ENABLED": _flag("guardrails_enabled", "1"),
         "ACQ_SKIP_OVERPRICED": _flag("skip_overpriced", "0"),
         "ACQ_NOTE_RATE_PCT": note_rate,
         "ACQ_NOTE_YEARS": note_years,
@@ -867,6 +1105,43 @@ def acquisitions_subsidiary_delete(sub_id: int):
     return jsonify({"ok": True})
 
 
+@bp.route("/api/acquisitions/notes", methods=["GET", "POST"])
+def acquisitions_notes():
+    conn = acq_store.connect()
+    try:
+        if request.method == "POST":
+            data = request.get_json(silent=True) or {}
+            nid = acq_store.upsert_seller_note(conn, data)
+            return jsonify({"ok": True, "id": nid, "treasury": acq_treasury.treasury_summary(conn)})
+        return jsonify({"ok": True, "notes": acq_store.list_seller_notes(conn), "treasury": acq_treasury.treasury_summary(conn)})
+    except ValueError as exc:
+        return jsonify({"ok": False, "error": str(exc)}), 400
+    finally:
+        conn.close()
+
+
+@bp.route("/api/acquisitions/notes/<int:note_id>/pay", methods=["POST"])
+def acquisitions_note_pay(note_id: int):
+    conn = acq_store.connect()
+    try:
+        res = acq_store.record_note_payment(conn, note_id)
+        return jsonify({"ok": True, **res, "treasury": acq_treasury.treasury_summary(conn)})
+    except ValueError as exc:
+        return jsonify({"ok": False, "error": str(exc)}), 404
+    finally:
+        conn.close()
+
+
+@bp.route("/api/acquisitions/notes/<int:note_id>/delete", methods=["POST"])
+def acquisitions_note_delete(note_id: int):
+    conn = acq_store.connect()
+    try:
+        acq_store.delete_seller_note(conn, note_id)
+    finally:
+        conn.close()
+    return jsonify({"ok": True})
+
+
 @bp.route("/api/acquisitions/scan", methods=["POST"])
 def acquisitions_scan_now():
     conn = acq_store.connect()
@@ -878,6 +1153,20 @@ def acquisitions_scan_now():
         "ok": True,
         **res,
         "message": f"Scan complete: {res.get('found', 0)} checked, {res.get('new', 0)} new seller-financing opportunities added.",
+    })
+
+
+@bp.route("/api/acquisitions/offmarket-scan", methods=["POST"])
+def acquisitions_offmarket_scan_now():
+    conn = acq_store.connect()
+    try:
+        res = acq_offmarket.run_offmarket_scan(conn)
+    finally:
+        conn.close()
+    return jsonify({
+        "ok": True,
+        **res,
+        "message": f"Off-market scan complete: {res.get('new', 0)} direct retiring-owner target(s) queued ({res.get('local_new', 0)} from El Grande local directory, {res.get('web_new', 0)} from web).",
     })
 
 
@@ -906,7 +1195,7 @@ def acquisitions_pursue_now():
     return jsonify({
         "ok": True,
         **res,
-        "message": f"Sent {res.get('sent', 0)} seller-financing inquiry email(s){err_note}.",
+        "message": f"Sent {res.get('sent', 0)} seller-financing / off-market inquiry email(s){err_note}.",
     })
 
 
@@ -967,6 +1256,8 @@ def acquisitions_set_stage(deal_id: int):
     conn = acq_store.connect()
     try:
         acq_store.update_deal_stage(conn, deal_id, stage)
+        if stage in ("interested", "under_contract"):
+            acq_store.ensure_diligence_checklist(conn, deal_id)
     finally:
         conn.close()
     return jsonify({"ok": True, "deal_id": deal_id, "stage": stage})

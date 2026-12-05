@@ -5,7 +5,7 @@ set -euo pipefail
 
 cd "$(dirname "$0")/.."
 ROOT="$PWD"
-VERS="${1:-0.20.0}"
+VERS="${1:-0.21.0}"
 OUT="$ROOT/artifacts"
 PKG="$ROOT/build/el-grande-chromeos-package"
 

@@ -407,5 +407,154 @@ class AcquisitionsTestCase(unittest.TestCase):
         self.assertEqual(comp["stats"]["cash_flow_positive"], 1)
 
 
+    def test_v21_offmarket_diligence_seller_notes_and_guardrails(self) -> None:
+        from datetime import date, timedelta
+        from acquisitions import diligence, notifier, offmarket, pursuer, store as acq_store, treasury
+        from sequencer.mailer import SendResult
+        from storage import store as base_store
+        from webui.app import app
+
+        # 1. Off-market local DB mining (no brokers) + owner-to-owner email template
+        base_conn = base_store.connect()
+        try:
+            base_conn.execute(
+                """INSERT INTO leads (place_key, name, category, address, phone, website, email, email_status)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    "pk-off-1",
+                    "Lakeside Coin Laundromat",
+                    "Laundromat",
+                    "Traverse City, MI",
+                    "231-555-0199",
+                    "https://lakesidelaundromat.example",
+                    "owner@lakesidelaundromat.example",
+                    "valid",
+                ),
+            )
+            base_conn.commit()
+        finally:
+            base_conn.close()
+
+        conn = acq_store.connect()
+        try:
+            res_local = offmarket.import_from_local_leads_db(conn, limit=10)
+            self.assertEqual(res_local["checked"], 1)
+            self.assertEqual(res_local["new"], 1)
+
+            off_deals = [d for d in acq_store.list_deals(conn) if d["platform"] == "off-market-direct"]
+            self.assertEqual(len(off_deals), 1)
+            off_deal = off_deals[0]
+            self.assertEqual(int(off_deal["zero_down"]), 1)
+
+            subj, body = pursuer.compose_inquiry(off_deal, step=1)
+            self.assertIn("Confidential Owner-to-Owner Inquiry", subj)
+            self.assertIn("zero broker commission", body.lower())
+
+            deal_id = int(off_deal["id"])
+
+            # 2. 10-point Diligence Checklist + Financial Red-Flag Auditor
+            items = acq_store.ensure_diligence_checklist(conn, deal_id)
+            self.assertEqual(len(items), len(diligence.DEFAULT_CHECKLIST))
+            self.assertEqual(len(items), 10)
+
+            risky_text = (
+                "2023 revenue $300,000; 2024 revenue $220,000. "
+                "Pending IRS tax lien and lease expires in 6 months. "
+                "Owner works 65 hours per week and equipment needs repair."
+            )
+            audit = diligence.audit_financial_text(off_deal, risky_text)
+            self.assertEqual(audit["verdict"], "RED_FLAG")
+            self.assertGreaterEqual(audit["risk_score"], 50)
+            self.assertGreaterEqual(len(audit["red_flags"]), 3)
+            self.assertTrue(audit["dont_forget"])
+
+            # 3. Subsidiaries + Seller-Note Ledger + Cash Sweep Treasury
+            sub_id = acq_store.upsert_subsidiary(conn, {
+                "name": "Northwoods Laundromat LLC",
+                "industry": "Laundromat",
+                "monthly_revenue": "12000",
+                "monthly_expenses": "7000",
+                "cash_reserve": "2500",
+                "manager_name": "Self",
+                "autonomy_score": 3,
+            })
+            today = date.today()
+            due_soon = min(28, max(1, (today + timedelta(days=2)).day))
+            balloon_soon = (today + timedelta(days=90)).isoformat()
+            note_id = acq_store.upsert_seller_note(conn, {
+                "subsidiary_id": str(sub_id),
+                "deal_title": "Lakeside Laundromat Note",
+                "lender_name": "Robert Miller",
+                "original_principal": "200000",
+                "current_balance": "200000",
+                "interest_rate_pct": "6.0",
+                "monthly_payment": "2500",
+                "due_day": str(due_soon),
+                "balloon_date": balloon_soon,
+            })
+
+            tsum = treasury.treasury_summary(conn, today=today)
+            self.assertEqual(tsum["subsidiary_net_monthly"], 5000)
+            self.assertEqual(tsum["monthly_notes_total"], 2500)
+            self.assertEqual(tsum["true_free_cash_flow"], 2500)
+            self.assertEqual(tsum["active_notes_count"], 1)
+            self.assertEqual(len(tsum["upcoming_balloons"]), 1)
+
+            # 4. Management-by-Exception Guardrails + 1x/day alert throttle
+            alerts = treasury.evaluate_guardrails(conn, today=today)
+            codes = {a["code"] for a in alerts}
+            self.assertIn(f"sub_note_reserve:{sub_id}", codes)
+            self.assertIn(f"sub_autonomy:{sub_id}", codes)
+            self.assertIn(f"note_balloon:{note_id}", codes)
+
+            os.environ["ACQ_GUARDRAILS_ENABLED"] = "1"
+            with patch("sequencer.mailer.send_email", return_value=SendResult(status="sent")) as m_gr:
+                g1 = notifier.check_guardrails_and_alert(conn)
+                self.assertTrue(g1["sent"])
+                self.assertGreaterEqual(g1["alerts"], 2)
+                g2 = notifier.check_guardrails_and_alert(conn)
+                self.assertFalse(g2["sent"])
+                self.assertEqual(g2["reason"], "already_alerted_today")
+                self.assertEqual(m_gr.call_count, 1)
+        finally:
+            conn.close()
+
+        # 5. Web UI & API routes (Diligence page, Checklist toggle, Audit API, Notes Pay API, Companion Feed)
+        client = app.test_client()
+
+        r_page = client.get(f"/acquisitions/deal/{deal_id}/diligence")
+        self.assertEqual(r_page.status_code, 200)
+        self.assertIn(b"Due Diligence &amp; Red-Flag Audit", r_page.data)
+
+        r_chk = client.post(
+            f"/api/acquisitions/deal/{deal_id}/diligence",
+            json={"item_key": "nda_tax_returns", "status": "done", "note": "Verified CPA returns"},
+        )
+        self.assertEqual(r_chk.status_code, 200)
+        chk_items = {it["item_key"]: it for it in r_chk.get_json()["items"]}
+        self.assertEqual(chk_items["nda_tax_returns"]["status"], "done")
+
+        r_aud = client.post(
+            f"/api/acquisitions/deal/{deal_id}/audit",
+            json={"text": "Pending IRS tax lien and lease expires in 6 months. Declining revenue down 20%.", "source_name": "CIM.txt"},
+        )
+        self.assertEqual(r_aud.status_code, 200)
+        self.assertEqual(r_aud.get_json()["audit"]["verdict"], "RED_FLAG")
+
+        r_pay = client.post(f"/api/acquisitions/notes/{note_id}/pay")
+        self.assertEqual(r_pay.status_code, 200)
+        pay_data = r_pay.get_json()
+        self.assertEqual(pay_data["interest_paid"], 1000)
+        self.assertEqual(pay_data["principal_paid"], 1500)
+        self.assertEqual(pay_data["new_balance"], 198500)
+
+        r_comp = client.get("/api/acquisitions/companion")
+        self.assertEqual(r_comp.status_code, 200)
+        comp = r_comp.get_json()
+        self.assertTrue(comp["ok"])
+        self.assertEqual(comp["treasury"]["true_free_cash_flow"], 2500)
+        self.assertEqual(comp["treasury"]["total_note_balance"], 198500)
+        self.assertTrue(len(comp["guardrails"]) >= 2)
+
 if __name__ == "__main__":
     unittest.main()

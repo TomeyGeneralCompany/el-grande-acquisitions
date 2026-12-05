@@ -6,7 +6,7 @@ from datetime import datetime
 import os
 from typing import Any
 
-from acquisitions import multichannel, notifier, pursuer, scanner, store as acq_store
+from acquisitions import multichannel, notifier, offmarket, pursuer, scanner, store as acq_store
 from core.logbook import get_logger
 
 log = get_logger(__name__)
@@ -45,9 +45,13 @@ def run_tick(conn=None, *, force_scan: bool = False) -> dict[str, Any]:
     try:
         replies = notifier.check_replies_and_alert(conn)
         digest = notifier.send_daily_digest_if_due(conn)
+        guardrails = notifier.check_guardrails_and_alert(conn)
         scan_res = {"found": 0, "new": 0}
+        offmarket_res = {"found": 0, "new": 0}
         if force_scan or _scan_needed(conn):
             scan_res = scanner.run_brokerage_scan(conn)
+            if os.environ.get("ACQ_OFFMARKET_ENABLED", "0").strip() == "1":
+                offmarket_res = offmarket.run_offmarket_scan(conn)
         pursue_res = pursuer.pursue_due_deals(conn)
         sms_res = multichannel.pursue_sms_deals(conn)
         form_res = multichannel.pursue_contact_forms(conn)
@@ -56,7 +60,9 @@ def run_tick(conn=None, *, force_scan: bool = False) -> dict[str, Any]:
             "ran": True,
             "replies": replies,
             "digest": digest,
+            "guardrails": guardrails,
             "scan": scan_res,
+            "offmarket": offmarket_res,
             "pursue": pursue_res,
             "sms": sms_res,
             "forms": form_res,

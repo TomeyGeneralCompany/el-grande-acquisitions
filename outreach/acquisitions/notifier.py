@@ -13,7 +13,7 @@ from typing import Any
 
 import httpx
 
-from acquisitions import store as acq_store
+from acquisitions import store as acq_store, treasury
 from config import IMAP, OUTREACH_IDENTITY, SMTP
 from core.logbook import get_logger
 from sequencer import mailer
@@ -329,6 +329,8 @@ def send_daily_digest(conn) -> dict[str, Any]:
     started = datetime.now().isoformat(timespec="seconds")
     stats = acq_store.summary_stats(conn)
     subs = acq_store.subsidiary_summary(conn)
+    tsum = treasury.treasury_summary(conn)
+    g_alerts = treasury.evaluate_guardrails(conn)
     ready_deals = acq_store.list_deals(conn, stage="interested", limit=10)
     zd_deals = acq_store.list_deals(conn, zero_down_only=True, limit=5)
 
@@ -368,7 +370,8 @@ def send_daily_digest(conn) -> dict[str, Any]:
         f"HOLDING COMPANY SUBSIDIARIES ({subs['count']} active):\n"
         f"- Combined Monthly Revenue: ${subs['monthly_revenue']:,}\n"
         f"- Combined Monthly Net Cash Flow: ${subs['monthly_net']:,}/mo\n"
-        f"- Combined Cash Reserves: ${subs['cash_reserve']:,}  |  Avg Autonomy: {subs['avg_autonomy']}/10\n\n"
+        f"- Active Seller Notes: {tsum['active_notes_count']} (${tsum['monthly_notes_total']:,}/mo)  |  True Free Cash Flow: ${tsum['true_free_cash_flow']:,}/mo\n"
+        f"- Combined Cash Reserves: ${subs['cash_reserve']:,}  |  Avg Autonomy: {subs['avg_autonomy']}/10  |  Guardrail Flags: {len(g_alerts)}\n\n"
         f"DEALS READY FOR YOUR SIGNATURE / PAPERWORK:\n" + "\n".join(ready_lines) + "\n\n"
         f"TOP ZERO-DOWN PRIORITY TARGETS:\n" + "\n".join(zd_lines) + "\n"
     )
@@ -416,3 +419,67 @@ def send_daily_digest_if_due(conn) -> dict[str, Any]:
     if acq_store.last_digest_date(conn) == today:
         return {"sent": False, "reason": "already_sent_today"}
     return send_daily_digest(conn)
+
+
+def check_guardrails_and_alert(conn, *, force: bool = False) -> dict[str, Any]:
+    """Management-by-exception watchdog: notify owner ONLY when critical/warning red lines fire."""
+    if not force and os.environ.get("ACQ_GUARDRAILS_ENABLED", "1").strip() == "0":
+        return {"alerts": 0, "sent": False, "reason": "disabled"}
+    today = datetime.now().strftime("%Y-%m-%d")
+    if not force and acq_store.last_guardrail_alert_date(conn) == today:
+        return {"alerts": 0, "sent": False, "reason": "already_alerted_today"}
+
+    all_alerts = treasury.evaluate_guardrails(conn)
+    actionable = [a for a in all_alerts if a["severity"] in ("critical", "warning")]
+    if not actionable:
+        return {"alerts": 0, "sent": False, "reason": "all_clear"}
+
+    started = datetime.now().isoformat(timespec="seconds")
+    alert_email = (
+        os.environ.get("ACQ_ALERT_EMAIL", "").strip()
+        or os.environ.get("ABD_OWNER_REPORT_TO", "").strip()
+        or os.environ.get("SMTP_EMAIL", "").strip()
+        or SMTP.get("email", "").strip()
+    )
+    push_url = os.environ.get("ACQ_PUSH_URL", "").strip()
+    smtp_user = os.environ.get("SMTP_EMAIL", "").strip() or SMTP.get("email", "").strip()
+    smtp_pass = os.environ.get("SMTP_APP_PASSWORD", "").strip() or SMTP.get("password", "").strip()
+
+    lines = [f"[{a['severity'].upper()}] {a['title']}\n  -> {a['detail']}" for a in actionable]
+    subject = f"[El Grande Guardrail Alert] {len(actionable)} Red-Line Item(s) Need Attention"
+    body = (
+        "TOMEY GENERAL COMPANY — ABSENTEE-OWNER GUARDRAIL WATCHDOG\n\n"
+        + "\n\n".join(lines)
+        + "\n\n---\nAutomated management-by-exception alert from El Grande Acquisitions."
+    )
+
+    sent = False
+    if alert_email and smtp_user and smtp_pass:
+        try:
+            res = mailer.send_email(alert_email, subject, body, dry_run=False)
+            sent = res.status == "sent"
+        except Exception as exc:
+            log.warning("Guardrail email alert failed: %s", exc)
+    if push_url.startswith(("http://", "https://")):
+        try:
+            has_crit = any(a["severity"] == "critical" for a in actionable)
+            httpx.post(
+                push_url,
+                content="\n".join(a["title"] for a in actionable[:4]).encode("utf-8"),
+                headers={"Title": f"El Grande: {len(actionable)} Red-Line Alert(s)", "Priority": "urgent" if has_crit else "high"},
+                timeout=8.0,
+            )
+            sent = True
+        except Exception as exc:
+            log.warning("Guardrail push failed: %s", exc)
+
+    acq_store.record_run(
+        conn,
+        kind="guardrails",
+        alerts_count=len(actionable) if sent else 0,
+        outcome="ok" if sent else "skipped",
+        detail="; ".join(a["title"] for a in actionable[:3])[:300],
+        started_at=started,
+        ended_at=datetime.now().isoformat(timespec="seconds"),
+    )
+    return {"alerts": len(actionable), "sent": sent, "items": actionable}

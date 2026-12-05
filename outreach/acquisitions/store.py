@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta
+import json
 import sqlite3
 from typing import Any
 
@@ -92,6 +93,48 @@ CREATE TABLE IF NOT EXISTS acquisition_subsidiaries (
     cash_reserve INTEGER NOT NULL DEFAULT 0,
     manager_name TEXT NOT NULL DEFAULT '',
     autonomy_score INTEGER NOT NULL DEFAULT 5,
+    notes TEXT NOT NULL DEFAULT '',
+    updated_at TEXT NOT NULL
+);
+
+
+CREATE TABLE IF NOT EXISTS acquisition_diligence (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    deal_id INTEGER NOT NULL,
+    item_key TEXT NOT NULL,
+    label TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'open',
+    note TEXT NOT NULL DEFAULT '',
+    updated_at TEXT NOT NULL,
+    UNIQUE(deal_id, item_key),
+    FOREIGN KEY(deal_id) REFERENCES acquisition_deals(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS acquisition_audits (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    deal_id INTEGER NOT NULL,
+    verdict TEXT NOT NULL,
+    risk_score INTEGER NOT NULL DEFAULT 0,
+    red_flags_json TEXT NOT NULL DEFAULT '[]',
+    positives_json TEXT NOT NULL DEFAULT '[]',
+    source_name TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    FOREIGN KEY(deal_id) REFERENCES acquisition_deals(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS acquisition_seller_notes (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    subsidiary_id INTEGER,
+    lender_name TEXT NOT NULL,
+    deal_title TEXT NOT NULL,
+    original_principal INTEGER NOT NULL DEFAULT 0,
+    current_balance INTEGER NOT NULL DEFAULT 0,
+    interest_rate_pct REAL NOT NULL DEFAULT 7.0,
+    monthly_payment INTEGER NOT NULL DEFAULT 0,
+    due_day INTEGER NOT NULL DEFAULT 1,
+    balloon_date TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'active',
+    last_paid_at TEXT NOT NULL DEFAULT '',
     notes TEXT NOT NULL DEFAULT '',
     updated_at TEXT NOT NULL
 );
@@ -732,3 +775,169 @@ def summary_stats(conn: sqlite3.Connection) -> dict[str, Any]:
     counts["subsidiaries_count"] = sub_sum["count"]
     counts["subsidiary_net_monthly"] = sub_sum["monthly_net"]
     return counts
+
+
+# --- Due-Diligence Checklist & Red-Flag Audits ---
+
+def ensure_diligence_checklist(conn: sqlite3.Connection, deal_id: int) -> list[dict[str, Any]]:
+    from acquisitions import diligence
+    ensure_tables(conn)
+    ts = _now()
+    for key, label in diligence.DEFAULT_CHECKLIST:
+        conn.execute(
+            """INSERT OR IGNORE INTO acquisition_diligence (deal_id, item_key, label, status, note, updated_at)
+               VALUES (?, ?, ?, 'open', '', ?)""",
+            (int(deal_id), key, label, ts),
+        )
+    conn.commit()
+    return list_diligence_items(conn, deal_id)
+
+
+def list_diligence_items(conn: sqlite3.Connection, deal_id: int) -> list[dict[str, Any]]:
+    ensure_tables(conn)
+    rows = conn.execute(
+        "SELECT * FROM acquisition_diligence WHERE deal_id = ? ORDER BY id ASC",
+        (int(deal_id),),
+    ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def set_diligence_item_status(conn: sqlite3.Connection, deal_id: int, item_key: str, status: str, note: str = "") -> None:
+    ensure_tables(conn)
+    st_val = status if status in ("open", "done", "flagged") else "open"
+    conn.execute(
+        "UPDATE acquisition_diligence SET status = ?, note = ?, updated_at = ? WHERE deal_id = ? AND item_key = ?",
+        (st_val, str(note or "")[:400], _now(), int(deal_id), str(item_key)),
+    )
+    conn.commit()
+
+
+def save_audit(conn: sqlite3.Connection, deal_id: int, audit: dict[str, Any], source_name: str = "") -> int:
+    ensure_tables(conn)
+    cur = conn.execute(
+        """INSERT INTO acquisition_audits (deal_id, verdict, risk_score, red_flags_json, positives_json, source_name, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?)""",
+        (
+            int(deal_id),
+            str(audit.get("verdict") or "CAUTION"),
+            int(audit.get("risk_score") or 0),
+            json.dumps(audit.get("red_flags") or []),
+            json.dumps(audit.get("positives") or []),
+            str(source_name or "")[:160],
+            _now(),
+        ),
+    )
+    conn.commit()
+    return int(cur.lastrowid)
+
+
+def latest_audit(conn: sqlite3.Connection, deal_id: int) -> dict[str, Any] | None:
+    ensure_tables(conn)
+    row = conn.execute(
+        "SELECT * FROM acquisition_audits WHERE deal_id = ? ORDER BY id DESC LIMIT 1",
+        (int(deal_id),),
+    ).fetchone()
+    if not row:
+        return None
+    d = dict(row)
+    try:
+        d["red_flags"] = json.loads(d.get("red_flags_json") or "[]")
+    except Exception:
+        d["red_flags"] = []
+    try:
+        d["positives"] = json.loads(d.get("positives_json") or "[]")
+    except Exception:
+        d["positives"] = []
+    return d
+
+
+# --- Seller-Note Ledger ---
+
+def upsert_seller_note(conn: sqlite3.Connection, data: dict[str, Any], *, now: str | None = None) -> int:
+    ensure_tables(conn)
+    ts = now or _now()
+    deal_title = str(data.get("deal_title") or "").strip()[:160]
+    lender = str(data.get("lender_name") or "").strip()[:140]
+    if not deal_title or not lender:
+        raise ValueError("Deal title and seller/lender name are required")
+    orig = max(0, int(underwriter.parse_money(data.get("original_principal")) or 0))
+    bal = max(0, int(underwriter.parse_money(data.get("current_balance")) or orig))
+    try:
+        rate = max(0.0, min(25.0, float(str(data.get("interest_rate_pct") or "7.0"))))
+    except ValueError:
+        rate = 7.0
+    pmt = max(0, int(underwriter.parse_money(data.get("monthly_payment")) or 0))
+    if pmt == 0 and bal > 0:
+        pmt = int(round(underwriter.monthly_amortized_payment(bal, rate, 10)))
+    due_day = max(1, min(28, int(str(data.get("due_day") or "1"))))
+    balloon = str(data.get("balloon_date") or "").strip()[:10]
+    sub_raw = str(data.get("subsidiary_id") or "").strip()
+    sub_id = int(sub_raw) if sub_raw.isdigit() else None
+    notes_txt = str(data.get("notes") or "").strip()[:500]
+
+    cur = conn.execute(
+        """INSERT INTO acquisition_seller_notes
+           (subsidiary_id, lender_name, deal_title, original_principal, current_balance,
+            interest_rate_pct, monthly_payment, due_day, balloon_date, status, notes, updated_at)
+           VALUES (?,?,?,?,?,?,?,?,?,'active',?,?)""",
+        (sub_id, lender, deal_title, orig, bal, rate, pmt, due_day, balloon, notes_txt, ts),
+    )
+    conn.commit()
+    return int(cur.lastrowid)
+
+
+def list_seller_notes(conn: sqlite3.Connection) -> list[dict[str, Any]]:
+    ensure_tables(conn)
+    rows = conn.execute(
+        """SELECT n.*, COALESCE(s.name, '') AS subsidiary_name
+           FROM acquisition_seller_notes n
+           LEFT JOIN acquisition_subsidiaries s ON s.id = n.subsidiary_id
+           ORDER BY CASE n.status WHEN 'active' THEN 0 ELSE 1 END, n.due_day ASC, n.id DESC"""
+    ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def record_note_payment(conn: sqlite3.Connection, note_id: int, *, now: str | None = None) -> dict[str, Any]:
+    """Record one monthly seller-note payment, splitting interest & principal cleanly."""
+    ensure_tables(conn)
+    row = conn.execute("SELECT * FROM acquisition_seller_notes WHERE id = ?", (int(note_id),)).fetchone()
+    if not row:
+        raise ValueError("Seller note not found")
+    n = dict(row)
+    bal = int(n["current_balance"] or 0)
+    pmt = int(n["monthly_payment"] or 0)
+    rate = float(n["interest_rate_pct"] or 0.0)
+    interest = int(round(bal * (rate / 100.0) / 12.0))
+    principal_paid = max(0, pmt - interest)
+    new_bal = max(0, bal - principal_paid)
+    new_status = "paid_off" if new_bal == 0 else "active"
+    ts = now or _now()
+    conn.execute(
+        """UPDATE acquisition_seller_notes
+           SET current_balance = ?, status = ?, last_paid_at = ?, updated_at = ?
+           WHERE id = ?""",
+        (new_bal, new_status, ts, ts, int(note_id)),
+    )
+    conn.commit()
+    return {
+        "note_id": int(note_id),
+        "payment": pmt,
+        "interest_paid": interest,
+        "principal_paid": principal_paid,
+        "new_balance": new_bal,
+        "status": new_status,
+    }
+
+
+def delete_seller_note(conn: sqlite3.Connection, note_id: int) -> None:
+    ensure_tables(conn)
+    conn.execute("DELETE FROM acquisition_seller_notes WHERE id = ?", (int(note_id),))
+    conn.commit()
+
+
+def last_guardrail_alert_date(conn: sqlite3.Connection) -> str:
+    ensure_tables(conn)
+    row = conn.execute(
+        "SELECT started_at FROM acquisition_runs WHERE kind = 'guardrails' AND outcome = 'ok' ORDER BY id DESC LIMIT 1"
+    ).fetchone()
+    return str(row["started_at"])[:10] if row else ""

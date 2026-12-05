@@ -31,6 +31,21 @@ Best regards,
 {sender_title}, {company}
 {contact_line}"""
 
+
+DEFAULT_OFFMARKET_TEMPLATE = """Hi {broker_greeting},
+
+This is {sender_name}, {sender_title} of {company}. I'm reaching out owner-to-owner — not as a broker — because we admire the local business you've built ({deal_title}{location_phrase}).
+
+If you have ever thought about stepping back or retiring over the next 1 to 3 years, {company} acquires established local businesses directly (with zero broker commissions) and can structure a clean seller-financed retirement buyout so you receive dependable monthly income while we keep your reputation and team taken care of.
+
+No pressure at all — if you'd ever be open to a confidential 10-minute conversation, just reply here. If you're not planning to sell anytime soon, a quick "not right now" is completely fine and I won't bother you.
+
+Wishing you continued success,
+{sender_name}
+{sender_title}, {company}
+{contact_line}"""
+
+
 DEFAULT_FOLLOWUP_TEMPLATE = """Hi {broker_greeting},
 
 Just following up on my earlier note regarding {deal_title}. {company} prioritizes zero-down / 100% seller-financed {asset_label} acquisitions (and flexible owner-carry deals), and we can move straight to NDA and paperwork if the seller is open to terms.
@@ -115,9 +130,14 @@ def compose_inquiry(deal: dict[str, Any], *, step: int = 1) -> tuple[str, str]:
     signals = str(deal.get("financing_signals") or "").strip()
     terms_phrase = f" (we noted {signals} on the listing)" if signals else ""
 
+    is_offmarket = str(deal.get("platform") or "") == "off-market-direct"
     if step <= 1:
-        tpl = load_template()
-        subject = f"Seller-Financing Buyer Inquiry — {deal_title[:72]}"
+        if is_offmarket:
+            tpl = DEFAULT_OFFMARKET_TEMPLATE
+            subject = f"Confidential Owner-to-Owner Inquiry — {deal_title[:65]}"
+        else:
+            tpl = load_template()
+            subject = f"Seller-Financing Buyer Inquiry — {deal_title[:72]}"
     elif step == 2:
         tpl = DEFAULT_FOLLOWUP_TEMPLATE
         subject = f"Re: Seller-Financing Buyer Inquiry — {deal_title[:72]}"
