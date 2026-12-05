@@ -679,7 +679,10 @@ def upsert_subsidiary(conn: sqlite3.Connection, data: dict[str, Any], *, now: st
     exp = max(0, int(underwriter.parse_money(data.get("monthly_expenses")) or 0))
     res = max(0, int(underwriter.parse_money(data.get("cash_reserve")) or 0))
     mgr = str(data.get("manager_name") or "").strip()[:100]
-    auto_score = max(1, min(10, int(str(data.get("autonomy_score") or "5"))))
+    try:
+        auto_score = max(1, min(10, int(float(str(data.get("autonomy_score") or "5").strip()))))
+    except (ValueError, TypeError):
+        auto_score = 5
     notes = str(data.get("notes") or "").strip()[:600]
 
     existing = conn.execute("SELECT id FROM acquisition_subsidiaries WHERE LOWER(name) = LOWER(?)", (name,)).fetchone()
@@ -869,7 +872,10 @@ def upsert_seller_note(conn: sqlite3.Connection, data: dict[str, Any], *, now: s
     pmt = max(0, int(underwriter.parse_money(data.get("monthly_payment")) or 0))
     if pmt == 0 and bal > 0:
         pmt = int(round(underwriter.monthly_amortized_payment(bal, rate, 10)))
-    due_day = max(1, min(28, int(str(data.get("due_day") or "1"))))
+    try:
+        due_day = max(1, min(28, int(float(str(data.get("due_day") or "1").strip()))))
+    except (ValueError, TypeError):
+        due_day = 1
     balloon = str(data.get("balloon_date") or "").strip()[:10]
     sub_raw = str(data.get("subsidiary_id") or "").strip()
     sub_id = int(sub_raw) if sub_raw.isdigit() else None

@@ -31,9 +31,17 @@ def _money(val: int | float | None) -> str:
     return f"${int(round(val)):,}"
 
 
+def _pdf_safe(text: str) -> str:
+    """Sanitize scraped titles/notes so ReportLab Helvetica never renders boxes on emojis or non-WinAnsi glyphs."""
+    s = str(text or "")
+    for a, b in (("—", " - "), ("–", "-"), ("‘", "'"), ("’", "'"), ("“", '"'), ("”", '"'), ("…", "..."), ("•", "*")):
+        s = s.replace(a, b)
+    return s.encode("latin-1", errors="ignore").decode("latin-1")
+
+
 def _wrap_lines(text: str, max_chars: int = 88) -> list[str]:
     out: list[str] = []
-    for para in str(text or "").splitlines():
+    for para in _pdf_safe(text).splitlines():
         words = para.split()
         if not words:
             out.append("")
@@ -66,9 +74,9 @@ def _render_pdf_bytes(title: str, subtitle: str, sections: list[tuple[str, list[
         c.rect(0, h - 89, w, 5, stroke=0, fill=1)
         c.setFillColor(colors.white)
         c.setFont("Helvetica-Bold", 17)
-        c.drawString(48, h - 42, title)
+        c.drawString(48, h - 42, _pdf_safe(title))
         c.setFont("Helvetica", 10)
-        c.drawString(48, h - 62, subtitle)
+        c.drawString(48, h - 62, _pdf_safe(subtitle))
         return h - 114
 
     y = _draw_header()
@@ -80,7 +88,7 @@ def _render_pdf_bytes(title: str, subtitle: str, sections: list[tuple[str, list[
             y = _draw_header()
         c.setFillColorRGB(0, 0.52, 0.50)
         c.setFont("Helvetica-Bold", 11)
-        c.drawString(48, y, heading)
+        c.drawString(48, y, _pdf_safe(heading))
         y -= 5
         c.setStrokeColorRGB(0, 0.77, 0.75)
         c.setLineWidth(0.8)

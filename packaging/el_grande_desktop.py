@@ -26,7 +26,7 @@ import threading
 import time
 import webbrowser
 
-APP_VERSION = "0.21.0"
+APP_VERSION = "0.21.1"
 DESK_URL = "http://127.0.0.1:8765"
 
 
@@ -258,7 +258,7 @@ def _run_control_window(stop_event: threading.Event, log: logging.Logger) -> boo
     except Exception:
         return False
     win.title(f"El Grande v{APP_VERSION} — Tomey General Company")
-    win.geometry("420x300")
+    win.geometry("420x360")
     win.configure(bg="#000000")
     win.resizable(False, False)
 

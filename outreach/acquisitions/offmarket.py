@@ -106,7 +106,7 @@ def run_offmarket_scan(conn, *, max_queries: int = 3, max_per_query: int = 6) ->
     try:
         with httpx.Client(timeout=14.0) as client:
             for q in queries:
-                hits = scanner._search_duckduckgo_html(client, q, max_results=max_per_query)
+                hits = scanner._search_web_multi(client, q, max_results=max_per_query)
                 for hit in hits:
                     u = hit["url"]
                     if u in seen or any(b in u.lower() for b in ("bizbuysell", "bizquest", "loopnet", "crexi", "yelp", "facebook")):

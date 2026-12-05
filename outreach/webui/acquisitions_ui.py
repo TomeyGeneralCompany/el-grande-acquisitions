@@ -1019,14 +1019,21 @@ def acquisitions_save_settings():
     if asset_focus not in ("both", "business", "real_estate"):
         asset_focus = "both"
     max_price = re.sub(r"[^\d]", "", str(data.get("max_price", "") or ""))
-    daily_cap = str(max(1, min(100, int(str(data.get("daily_cap", "15") or "15")))))
-    scan_hours = str(max(1, min(72, int(str(data.get("scan_hours", "6") or "6")))))
+    def _safe_int(raw_val: Any, default: int, lo: int, hi: int) -> str:
+        try:
+            v = int(float(str(raw_val if raw_val not in (None, "") else default).strip()))
+        except (ValueError, TypeError):
+            v = default
+        return str(max(lo, min(hi, v)))
+
+    daily_cap = _safe_int(data.get("daily_cap"), 15, 1, 100)
+    scan_hours = _safe_int(data.get("scan_hours"), 6, 1, 72)
     try:
-        note_rate = f"{max(0.0, min(25.0, float(str(data.get('note_rate', '7.0') or '7.0')))):.2f}"
-    except ValueError:
+        note_rate = f"{max(0.0, min(25.0, float(str(data.get('note_rate', '7.0') or '7.0').strip()))):.2f}"
+    except (ValueError, TypeError):
         note_rate = "7.00"
-    note_years = str(max(1, min(30, int(str(data.get("note_years", "10") or "10")))))
-    digest_hour = str(max(0, min(23, int(str(data.get("digest_hour", "8") or "8")))))
+    note_years = _safe_int(data.get("note_years"), 10, 1, 30)
+    digest_hour = _safe_int(data.get("digest_hour"), 8, 0, 23)
     brokerage_urls = _sanitize_env_line(data.get("brokerage_urls", ""), sep="; ")
     custom_queries = _sanitize_env_line(data.get("custom_queries", ""), sep="; ")
     offmarket_niches = _sanitize_env_line(data.get("offmarket_niches", ""), sep=", ")

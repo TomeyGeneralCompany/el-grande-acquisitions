@@ -13,7 +13,10 @@ log = get_logger(__name__)
 
 
 def _scan_needed(conn) -> bool:
-    interval_h = max(1, int(os.environ.get("ACQ_SCAN_INTERVAL_HOURS", "6") or "6"))
+    try:
+        interval_h = max(1, int(str(os.environ.get("ACQ_SCAN_INTERVAL_HOURS", "6") or "6").strip()))
+    except ValueError:
+        interval_h = 6
     last = acq_store.last_scan_time(conn)
     if not last:
         return True
@@ -29,11 +32,19 @@ def _scan_needed(conn) -> bool:
     return False
 
 
+def _run_phase(name: str, fn, default: dict[str, Any]) -> dict[str, Any]:
+    try:
+        return fn()
+    except Exception as exc:
+        log.warning("Acquisition autopilot phase %r failed cleanly: %s", name, exc)
+        return {**default, "error": str(exc)}
+
+
 def run_tick(conn=None, *, force_scan: bool = False) -> dict[str, Any]:
-    """Run one complete 24/7 Acquisition Autopilot cycle:
+    """Run one complete 24/7 Acquisition Autopilot cycle with per-phase fault isolation:
       1. Check IMAP inbox for YES/NO replies, auto-answer buyer-bio screening, & alert owner.
-      2. Send Daily Executive Owner Brief if due (once/day).
-      3. Scan business brokerages & real estate platforms (browser + HTTPX) & underwrite DSCR.
+      2. Send Daily Executive Owner Brief if due (once/day) & evaluate absentee-owner guardrails.
+      3. Scan direct brokerages + multi-engine web (and off-market owners if enabled) & underwrite DSCR.
       4. Pursue queued/due Zero-Down & Seller-Financing opportunities via Email + SMS + Forms.
     """
     enabled = os.environ.get("ACQ_AUTOPILOT_ENABLED", "0").strip() == "1"
@@ -43,18 +54,18 @@ def run_tick(conn=None, *, force_scan: bool = False) -> dict[str, Any]:
     if conn is None:
         conn = acq_store.connect()
     try:
-        replies = notifier.check_replies_and_alert(conn)
-        digest = notifier.send_daily_digest_if_due(conn)
-        guardrails = notifier.check_guardrails_and_alert(conn)
-        scan_res = {"found": 0, "new": 0}
-        offmarket_res = {"found": 0, "new": 0}
+        replies = _run_phase("replies", lambda: notifier.check_replies_and_alert(conn), {"checked": 0, "matched": 0, "alerts": 0})
+        digest = _run_phase("digest", lambda: notifier.send_daily_digest_if_due(conn), {"sent": False})
+        guardrails = _run_phase("guardrails", lambda: notifier.check_guardrails_and_alert(conn), {"alerts": 0, "sent": False})
+        scan_res: dict[str, Any] = {"found": 0, "new": 0}
+        offmarket_res: dict[str, Any] = {"found": 0, "new": 0}
         if force_scan or _scan_needed(conn):
-            scan_res = scanner.run_brokerage_scan(conn)
+            scan_res = _run_phase("scan", lambda: scanner.run_brokerage_scan(conn), {"found": 0, "new": 0})
             if os.environ.get("ACQ_OFFMARKET_ENABLED", "0").strip() == "1":
-                offmarket_res = offmarket.run_offmarket_scan(conn)
-        pursue_res = pursuer.pursue_due_deals(conn)
-        sms_res = multichannel.pursue_sms_deals(conn)
-        form_res = multichannel.pursue_contact_forms(conn)
+                offmarket_res = _run_phase("offmarket", lambda: offmarket.run_offmarket_scan(conn), {"found": 0, "new": 0})
+        pursue_res = _run_phase("pursue", lambda: pursuer.pursue_due_deals(conn), {"sent": 0, "skipped": 0, "errors": 0})
+        sms_res = _run_phase("sms", lambda: multichannel.pursue_sms_deals(conn), {"sent": 0, "skipped": True, "errors": []})
+        form_res = _run_phase("forms", lambda: multichannel.pursue_contact_forms(conn), {"submitted": 0, "skipped": True, "errors": []})
         return {
             "ok": True,
             "ran": True,

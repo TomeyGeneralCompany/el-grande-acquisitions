@@ -556,5 +556,88 @@ class AcquisitionsTestCase(unittest.TestCase):
         self.assertEqual(comp["treasury"]["total_note_balance"], 198500)
         self.assertTrue(len(comp["guardrails"]) >= 2)
 
+    def test_v21_1_resilience_direct_feeds_and_sanitizers(self) -> None:
+        from acquisitions import autopilot, documents, scanner, store as acq_store
+        from webui.app import app
+
+        # 1. Labeled Asking Price must beat an earlier incidental dollar figure
+        mock_client = MagicMock()
+        sample_html = (
+            "<html><head><title>Michigan Auto Shop</title></head><body>"
+            "<p>Annual software subscription $1,200. Asking Price: $450,000. "
+            "Cash Flow: $160,000. Owner financing available, 100% seller financing.</p>"
+            "<form action='/inquire'><input name='email'></form></body></html>"
+        )
+        mock_resp = MagicMock(status_code=200, text=sample_html, url="https://us.businessesforsale.com/us/test-auto.aspx", headers={"content-type": "text/html"})
+        mock_client.get.return_value = mock_resp
+        deal = scanner.inspect_listing_url(mock_client, "https://us.businessesforsale.com/us/test-auto.aspx", verify_dns=False)
+        self.assertIsNotNone(deal)
+        self.assertEqual(deal["asking_price"], "$450,000")
+        self.assertEqual(deal["asking_price_num"], 450000)
+        self.assertEqual(deal["cash_flow"], "$160,000")
+        self.assertEqual(deal["zero_down"], 1)
+
+        # 2. Direct BusinessesForSale + Craigslist parsers extract real links cleanly
+        bfs_resp = MagicMock(
+            status_code=200,
+            text='<a href="https://us.businessesforsale.com/us/great-wash-mi.aspx">Great Car Wash In Michigan</a>',
+        )
+        mock_client.get.return_value = bfs_resp
+        bfs_hits = scanner._scan_businessesforsale_direct(mock_client, ["Michigan"], max_listings=5)
+        self.assertEqual(len(bfs_hits), 1)
+        self.assertIn("great-wash-mi.aspx", bfs_hits[0]["url"])
+
+        cl_resp = MagicMock(
+            status_code=200,
+            text='<li class="cl-static-search-result" title="4 Bed Colonial Land Contract"><a href="https://www.craigslist.org/view/d/detroit-test/abc123">link</a></li>',
+        )
+        mock_client.get.return_value = cl_resp
+        cl_hits = scanner._scan_craigslist_direct(mock_client, ["Michigan"], focus="real_estate", max_listings=5)
+        self.assertEqual(len(cl_hits), 1)
+        self.assertIn("Land Contract", cl_hits[0]["title"])
+
+        # 3. Autopilot isolates a failing phase so downstream phases still execute
+        os.environ["ACQ_AUTOPILOT_ENABLED"] = "1"
+        conn = acq_store.connect()
+        try:
+            with patch("acquisitions.notifier.check_replies_and_alert", side_effect=RuntimeError("IMAP down")), \
+                 patch("acquisitions.notifier.send_daily_digest_if_due", return_value={"sent": False}), \
+                 patch("acquisitions.notifier.check_guardrails_and_alert", return_value={"alerts": 0, "sent": False}), \
+                 patch("acquisitions.autopilot._scan_needed", return_value=False), \
+                 patch("acquisitions.pursuer.pursue_due_deals", return_value={"sent": 2, "skipped": 0, "errors": 0}) as m_pursue, \
+                 patch("acquisitions.multichannel.pursue_sms_deals", return_value={"sent": 0, "skipped": True, "errors": []}), \
+                 patch("acquisitions.multichannel.pursue_contact_forms", return_value={"submitted": 0, "skipped": True, "errors": []}):
+                tick = autopilot.run_tick(conn)
+                self.assertTrue(tick["ok"])
+                self.assertIn("error", tick["replies"])
+                self.assertEqual(tick["pursue"]["sent"], 2)
+                self.assertEqual(m_pursue.call_count, 1)
+        finally:
+            conn.close()
+
+        # 4. Emoji-filled Craigslist titles sanitize cleanly in PDF LOI generation
+        pdf_bytes, _, _ = documents.generate_loi_pdf({
+            "id": 99,
+            "title": "\U0001f3e1 OPEN HOUSE — Land Contract Deal \U0001f525",
+            "asking_price": "$250,000",
+            "cash_flow": "$95,000",
+            "location": "Detroit, MI",
+        })
+        self.assertTrue(pdf_bytes.startswith(b"%PDF-"))
+        self.assertGreater(len(pdf_bytes), 900)
+
+        # 5. Malformed numbers in settings API must not crash with HTTP 500
+        client = app.test_client()
+        r = client.post("/api/acquisitions/settings", json={
+            "regions": "Michigan",
+            "daily_cap": "abc",
+            "scan_hours": "bad",
+            "note_years": "ten",
+            "digest_hour": "",
+            "note_rate": "oops",
+        })
+        self.assertEqual(r.status_code, 200)
+        self.assertTrue(r.get_json()["ok"])
+
 if __name__ == "__main__":
     unittest.main()

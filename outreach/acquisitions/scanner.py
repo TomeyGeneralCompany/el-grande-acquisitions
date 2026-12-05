@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import csv
 from datetime import datetime
+import base64
 import hashlib
 import html
 import io
@@ -52,8 +53,12 @@ _REAL_ESTATE_HINTS = re.compile(
     re.I,
 )
 
+_LABELED_PRICE_RE = re.compile(
+    r"(?:asking\s*price|list\s*price|offering\s*price|purchase\s*price|sale\s*price)\s*[:\-]?\s*\$\s*([0-9]{1,3}(?:,[0-9]{3})+|[0-9]+(?:\.[0-9]+)?\s*[mk]\b)",
+    re.I,
+)
 _PRICE_RE = re.compile(
-    r"(?:asking\s*price|price|list\s*price|for\s+sale\s+at)?\s*\$\s*([0-9]{1,3}(?:,[0-9]{3})+|[0-9]+(?:\.[0-9]+)?\s*[mk]\b)",
+    r"(?:asking\s*price|price|list\s*price|for\s+sale\s+at)?\s*[:\-]?\s*\$\s*([0-9]{1,3}(?:,[0-9]{3})+|[0-9]+(?:\.[0-9]+)?\s*[mk]\b)",
     re.I,
 )
 _CASHFLOW_RE = re.compile(
@@ -233,6 +238,181 @@ def _search_duckduckgo_html(client: httpx.Client, query: str, max_results: int =
     return results
 
 
+_US_STATES = (
+    "alabama", "alaska", "arizona", "arkansas", "california", "colorado", "connecticut",
+    "delaware", "florida", "georgia", "hawaii", "idaho", "illinois", "indiana", "iowa",
+    "kansas", "kentucky", "louisiana", "maine", "maryland", "massachusetts", "michigan",
+    "minnesota", "mississippi", "missouri", "montana", "nebraska", "nevada",
+    "new-hampshire", "new-jersey", "new-mexico", "new-york", "north-carolina",
+    "north-dakota", "ohio", "oklahoma", "oregon", "pennsylvania", "rhode-island",
+    "south-carolina", "south-dakota", "tennessee", "texas", "utah", "vermont",
+    "virginia", "washington", "west-virginia", "wisconsin", "wyoming",
+)
+
+_STATE_CRAIGSLIST: dict[str, tuple[str, ...]] = {
+    "michigan": ("detroit", "grandrapids", "nmi"),
+    "midwest": ("detroit", "chicago", "columbus"),
+    "ohio": ("columbus", "cleveland", "cincinnati"),
+    "indiana": ("indianapolis", "fortwayne"),
+    "illinois": ("chicago", "peoria"),
+    "wisconsin": ("milwaukee", "madison"),
+    "texas": ("dallas", "houston", "austin"),
+    "florida": ("tampa", "orlando", "miami"),
+    "california": ("losangeles", "sfbay", "sandiego"),
+    "new-york": ("newyork", "buffalo"),
+    "pennsylvania": ("philadelphia", "pittsburgh"),
+    "georgia": ("atlanta",),
+    "north-carolina": ("charlotte", "raleigh"),
+    "tennessee": ("nashville", "knoxville"),
+    "arizona": ("phoenix",),
+    "colorado": ("denver",),
+    "minnesota": ("minneapolis",),
+    "missouri": ("kansascity", "stlouis"),
+}
+
+
+def _extract_state_slugs(regions: list[str]) -> list[str]:
+    slugs: list[str] = []
+    for raw in regions:
+        norm = re.sub(r"[^a-z]+", "-", str(raw or "").lower()).strip("-")
+        if norm in _US_STATES and norm not in slugs:
+            slugs.append(norm)
+        elif "midwest" in norm:
+            for st in ("michigan", "ohio", "indiana", "wisconsin"):
+                if st not in slugs:
+                    slugs.append(st)
+    return slugs[:3]
+
+
+def _search_bing_html(client: httpx.Client, query: str, max_results: int = 10) -> list[dict[str, str]]:
+    """Fallback HTML search via Bing (with ck/a base64 URL decoding) when DuckDuckGo throttles."""
+    results: list[dict[str, str]] = []
+    try:
+        resp = client.get(
+            "https://www.bing.com/search",
+            params={"q": query, "count": str(max(10, max_results))},
+            headers={"User-Agent": _UA, "Accept-Language": "en-US,en;q=0.9"},
+            follow_redirects=True,
+            timeout=14.0,
+        )
+        if resp.status_code >= 400:
+            return results
+        blocks = re.findall(
+            r'<li[^>]+class="b_algo"[^>]*>.*?<h2[^>]*><a[^>]+href="([^"]+)"[^>]*>(.*?)</a></h2>(.*?)</li>',
+            resp.text,
+            re.I | re.S,
+        )
+        for raw_href, raw_title, rest in blocks[:max_results]:
+            href = html.unescape(raw_href)
+            m = re.search(r"[?&]u=a1([A-Za-z0-9_-]+)", href)
+            if m:
+                b64 = m.group(1) + "=" * (-len(m.group(1)) % 4)
+                try:
+                    href = base64.urlsafe_b64decode(b64).decode("utf-8", errors="ignore")
+                except Exception:
+                    pass
+            if not href.startswith(("http://", "https://")):
+                continue
+            title = html.unescape(re.sub(r"<[^>]+>", "", raw_title)).strip()
+            p_m = re.search(r"<p[^>]*>(.*?)</p>", rest, re.I | re.S)
+            snippet = html.unescape(re.sub(r"<[^>]+>", "", p_m.group(1))).strip() if p_m else ""
+            results.append({"url": href, "title": title, "snippet": snippet})
+    except Exception as exc:
+        log.debug("Bing fallback query %r failed: %s", query, exc)
+    return results
+
+
+def _search_web_multi(client: httpx.Client, query: str, max_results: int = 10) -> list[dict[str, str]]:
+    """Resilient multi-engine web search: tries DuckDuckGo HTML first, falls back to Bing HTML."""
+    hits = _search_duckduckgo_html(client, query, max_results=max_results)
+    if hits:
+        return hits
+    return _search_bing_html(client, query, max_results=max_results)
+
+
+def _scan_businessesforsale_direct(client: httpx.Client, regions: list[str], *, max_listings: int = 12) -> list[dict[str, str]]:
+    """Directly scrape BusinessesForSale.com owner-financed business listings (HTTP 200, no CAPTCHA)."""
+    slugs = _extract_state_slugs(regions)
+    urls = [f"https://us.businessesforsale.com/us/search/owner-financed-businesses-for-sale-in-{st}" for st in slugs[:2]]
+    urls.append("https://us.businessesforsale.com/us/search/owner-financed-businesses-for-sale")
+    found: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for page_url in urls:
+        if len(found) >= max_listings:
+            break
+        try:
+            r = client.get(page_url, headers={"User-Agent": _UA, "Accept-Language": "en-US,en;q=0.9"}, follow_redirects=True, timeout=14.0)
+            if r.status_code >= 400:
+                continue
+            links = re.findall(
+                r'<a[^>]+href="(https://us\.businessesforsale\.com/us/[^"]+\.aspx)"[^>]*>(.*?)</a>',
+                r.text,
+                re.I | re.S,
+            )
+            for href, raw_title in links:
+                if len(found) >= max_listings:
+                    break
+                if "/search/" in href or href in seen:
+                    continue
+                title = html.unescape(re.sub(r"<[^>]+>", "", raw_title)).strip()
+                if len(title) < 8:
+                    continue
+                seen.add(href)
+                found.append({
+                    "url": href,
+                    "title": title,
+                    "snippet": "Owner financing / seller financing available — BusinessesForSale verified owner-financed listing.",
+                })
+        except Exception as exc:
+            log.debug("BusinessesForSale direct scan failed (%s): %s", page_url, exc)
+    return found
+
+
+def _scan_craigslist_direct(client: httpx.Client, regions: list[str], *, focus: str = "both", max_listings: int = 10) -> list[dict[str, str]]:
+    """Directly scrape Craigslist static HTML for Land Contract & Owner-Financed real estate / businesses."""
+    slugs = _extract_state_slugs(regions)
+    cities: list[str] = []
+    for st in slugs:
+        for c in _STATE_CRAIGSLIST.get(st, ()):
+            if c not in cities:
+                cities.append(c)
+    if not cities:
+        cities = ["detroit", "grandrapids"]
+    targets: list[tuple[str, str]] = []
+    for city in cities[:2]:
+        if focus in ("both", "real_estate"):
+            targets.append((f"https://{city}.craigslist.org/search/rea?query=land+contract", "Land contract / owner financed real estate listing"))
+            targets.append((f"https://{city}.craigslist.org/search/rea?query=owner+financing", "Owner financing real estate listing"))
+        if focus in ("both", "business"):
+            targets.append((f"https://{city}.craigslist.org/search/bfs?query=seller+financing", "Seller financing business for sale listing"))
+    found: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for page_url, hint in targets:
+        if len(found) >= max_listings:
+            break
+        try:
+            r = client.get(page_url, headers={"User-Agent": _UA, "Accept-Language": "en-US,en;q=0.9"}, follow_redirects=True, timeout=12.0)
+            if r.status_code >= 400:
+                continue
+            items = re.findall(
+                r'<li class="cl-static-search-result"[^>]*title="([^"]*)"[^>]*>.*?<a href="([^"]+)"',
+                r.text,
+                re.I | re.S,
+            )
+            for raw_title, href in items:
+                if len(found) >= max_listings:
+                    break
+                url = html.unescape(href)
+                if not url.startswith(("http://", "https://")) or url in seen:
+                    continue
+                title = html.unescape(raw_title).strip()
+                seen.add(url)
+                found.append({"url": url, "title": title, "snippet": f"{hint}: {title}"})
+        except Exception as exc:
+            log.debug("Craigslist direct scan failed (%s): %s", page_url, exc)
+    return found
+
+
 def inspect_listing_url(
     client: httpx.Client,
     url: str,
@@ -319,7 +499,7 @@ def inspect_listing_url(
             email_status = "valid"
 
     phone = _extract_phone(combined)
-    price_m = _PRICE_RE.search(combined)
+    price_m = _LABELED_PRICE_RE.search(combined) or _PRICE_RE.search(combined)
     asking_price = ("$" + price_m.group(1).strip()) if price_m else ""
     asking_num = parse_price_number(asking_price)
     cf_m = _CASHFLOW_RE.search(combined)
@@ -421,9 +601,40 @@ def run_brokerage_scan(conn, *, max_queries: int = 6, max_per_query: int = 8) ->
             found += 1
             inserted += int(is_new)
 
-        # 2. Live search across business brokerages & real estate platforms
+        # 2. Direct live brokerage & real-estate feeds (BusinessesForSale Owner-Financed + Craigslist Land Contract)
+        direct_hits: list[dict[str, str]] = []
+        if crit["focus"] in ("both", "business"):
+            direct_hits.extend(_scan_businessesforsale_direct(client, crit["regions"], max_listings=max_per_query + 4))
+        direct_hits.extend(_scan_craigslist_direct(client, crit["regions"], focus=crit["focus"], max_listings=max_per_query))
+        for hit in direct_hits:
+            u = hit["url"]
+            if u in seen_urls:
+                continue
+            seen_urls.add(u)
+            deal = inspect_listing_url(
+                client,
+                u,
+                hint_title=hit.get("title", ""),
+                hint_snippet=hit.get("snippet", ""),
+                default_region=", ".join(crit["regions"][:2]),
+            )
+            if not deal:
+                continue
+            if crit["focus"] != "both" and deal["asset_type"] != crit["focus"]:
+                continue
+            if crit["max_price"] and deal.get("asking_price_num") and deal["asking_price_num"] > crit["max_price"]:
+                continue
+            if crit["zero_down_only"] and not deal.get("zero_down"):
+                continue
+            if deal["financing_score"] < 15 and not deal["broker_email"] and not deal.get("contact_form_url"):
+                continue
+            _, is_new = acq_store.upsert_deal(conn, deal)
+            found += 1
+            inserted += int(is_new)
+
+        # 3. Live multi-engine web search across business brokerages & real estate platforms
         for query in queries:
-            hits = _search_duckduckgo_html(client, query, max_results=max_per_query)
+            hits = _search_web_multi(client, query, max_results=max_per_query)
             for hit in hits:
                 u = hit["url"]
                 if u in seen_urls:
