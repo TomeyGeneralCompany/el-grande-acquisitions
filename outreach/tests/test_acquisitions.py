@@ -32,32 +32,39 @@ class AcquisitionsTestCase(unittest.TestCase):
         (self.tmp / "cfg").mkdir(parents=True, exist_ok=True)
 
         import config
-        config.DB_PATH = self.tmp / "outreach" / "leads.db"
         from storage import store as base_store
+        self._orig_cfg_db = config.DB_PATH
+        self._orig_store_db = base_store.DB_PATH
+        config.DB_PATH = self.tmp / "outreach" / "leads.db"
         base_store.DB_PATH = config.DB_PATH
         import office_settings
         self._orig_home_cfg = office_settings.HOME_CONFIG
         office_settings.HOME_CONFIG = self.tmp / "cfg" / "desk.env"
 
     def tearDown(self) -> None:
+        import config
+        from storage import store as base_store
         import office_settings
         office_settings.HOME_CONFIG = self._orig_home_cfg
+        config.DB_PATH = self._orig_cfg_db
+        base_store.DB_PATH = self._orig_store_db
         os.environ.clear()
         os.environ.update(self._orig_env)
+        if hasattr(config, "reload_runtime_settings"):
+            config.reload_runtime_settings()
         self._tmp.cleanup()
 
     def test_seller_financing_scoring(self) -> None:
         from acquisitions import scanner
         score_hi, sigs_hi = scanner.score_seller_financing(
-            "Profitable Laundromat — Seller Financing Available!",
-            "Owner will carry 20% down on land contract, retiring owner motivated.",
+            "Profitable Laundromat — Seller Financing Available! "
+            "Owner will carry 20% down on land contract, retiring owner motivated."
         )
         self.assertGreaterEqual(score_hi, 75)
         self.assertTrue(sigs_hi)
 
         score_cash, _ = scanner.score_seller_financing(
-            "Retail Strip Mall",
-            "Cash only. No seller financing or terms considered.",
+            "Retail Strip Mall — Cash only. No seller financing or terms considered."
         )
         self.assertEqual(score_cash, 0)
 

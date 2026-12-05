@@ -98,9 +98,18 @@ def parse_price_number(raw: str) -> int | None:
         return None
 
 
+_NEGATIVE_FINANCING_RE = re.compile(
+    r"\b(no\s+seller\s+financ|no\s+owner\s+financ|cash\s+only|all[\s-]+cash\s+only|"
+    r"no\s+terms\s+considered|will\s+not\s+carry|not\s+open\s+to\s+seller\s+financ)\b",
+    re.I,
+)
+
+
 def score_seller_financing(text: str) -> tuple[int, list[str]]:
     """Deterministically score seller-financing fit (0-100) from verified listing text."""
     blob = str(text or "")
+    if _NEGATIVE_FINANCING_RE.search(blob):
+        return 0, []
     score = 0
     matched: list[str] = []
     for pattern, weight, label in _FINANCING_WEIGHTS:
@@ -405,7 +414,7 @@ def import_deals_text(conn, raw_text: str, *, verify_dns: bool = True) -> dict[s
     """Import pasted listing URLs (one per line) OR CSV rows (title,url,email,phone,price,location,type,terms)."""
     text = str(raw_text or "").strip()
     if not text:
-        return {"inserted": 0, "updated": 0}
+        return {"inserted": 0, "updated": 0, "imported": 0, "new": 0}
     lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
     inserted = updated = 0
 
@@ -419,7 +428,7 @@ def import_deals_text(conn, raw_text: str, *, verify_dns: bool = True) -> dict[s
                 _, is_new = acq_store.upsert_deal(conn, deal)
                 inserted += int(is_new)
                 updated += int(not is_new)
-        return {"inserted": inserted, "updated": updated}
+        return {"inserted": inserted, "updated": updated, "imported": inserted + updated, "new": inserted}
 
     # CSV mode
     reader = csv.DictReader(io.StringIO(text))
@@ -458,4 +467,4 @@ def import_deals_text(conn, raw_text: str, *, verify_dns: bool = True) -> dict[s
         _, is_new = acq_store.upsert_deal(conn, deal)
         inserted += int(is_new)
         updated += int(not is_new)
-    return {"inserted": inserted, "updated": updated}
+    return {"inserted": inserted, "updated": updated, "imported": inserted + updated, "new": inserted}
