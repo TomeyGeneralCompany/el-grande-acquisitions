@@ -161,7 +161,7 @@ class AcquisitionsTestCase(unittest.TestCase):
         resp = client.get("/acquisitions")
         self.assertEqual(resp.status_code, 200)
         html_body = resp.get_data(as_text=True)
-        self.assertIn("24/7 Seller-Financing Acquisitions", html_body)
+        self.assertIn("24/7 Zero-Down Acquisitions", html_body)
         self.assertIn("#000000", html_body)
 
         # Save settings including multi-line template with % and quotes
