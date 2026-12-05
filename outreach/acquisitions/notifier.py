@@ -38,7 +38,7 @@ _INTERESTED_RE = re.compile(
     r"sign\s+the\s+nda|here\s+is\s+the\s+cim|financials\s+attached|rent\s+roll|"
     r"let[' ]?s\s+talk|give\s+me\s+a\s+call|send\s+(?:an?\s+)?(?:loi|offer)|"
     r"yes[,]?\s+the\s+seller|yes[,]?\s+we\s+are\s+open|happy\s+to\s+discuss\s+terms|"
-    r"down\s+payment\s+of|move\s+forward|paperwork)\b",
+    r"zero[\s-]+down|0\s*%?\s*down|no\s+money\s+down|100\s*%\s*(?:seller|owner)\s+financ|down\s+payment\s+of|move\s+forward|paperwork)\b",
     re.I,
 )
 _INFO_RE = re.compile(
@@ -108,8 +108,10 @@ def send_owner_alert(deal: dict[str, Any], classification: str, reply_subject: s
         "opt_out": "BROKER OPTED OUT",
     }
     banner = label_map.get(classification, "DEAL REPLY RECEIVED")
+    is_zd = bool(deal.get("zero_down"))
+    zd_tag = "[ZERO-DOWN PRIORITY] " if is_zd else ""
     title = str(deal.get("title") or "Opportunity").strip()
-    subject = f"[El Grande Acquisitions] {banner}: {title[:70]}"
+    subject = f"[El Grande Acquisitions] {zd_tag}{banner}: {title[:65]}"
     body = (
         f"STATUS: {banner}\n"
         f"DEAL: {title}\n"
@@ -144,11 +146,11 @@ def send_owner_alert(deal: dict[str, Any], classification: str, reply_subject: s
 
     if push_url.startswith(("http://", "https://")):
         try:
-            priority = "high" if classification == "interested" else "default"
+            priority = "urgent" if (classification == "interested" and is_zd) else ("high" if classification == "interested" else "default")
             httpx.post(
                 push_url,
                 content=f"{banner}\n{title} ({deal.get('asking_price') or 'Price N/A'})\n{reply_body[:300]}".encode("utf-8"),
-                headers={"Title": f"El Grande: {classification.upper()}", "Priority": priority},
+                headers={"Title": f"El Grande {zd_tag}{classification.upper()}".strip(), "Priority": priority},
                 timeout=8.0,
             )
             sent_any = True

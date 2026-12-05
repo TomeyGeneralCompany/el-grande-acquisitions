@@ -178,8 +178,8 @@ if sys.platform == "darwin":
         bundle_identifier="com.tomeygeneral.elgrande",
         info_plist={
             "CFBundleDisplayName": "El Grande",
-            "CFBundleShortVersionString": "0.19.0",
-            "CFBundleVersion": "0.19.0",
+            "CFBundleShortVersionString": "0.19.1",
+            "CFBundleVersion": "0.19.1",
             "NSHighResolutionCapable": True,
             "LSUIElement": False,
         },

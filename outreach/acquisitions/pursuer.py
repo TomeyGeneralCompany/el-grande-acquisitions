@@ -20,9 +20,9 @@ DEFAULT_ACQ_TEMPLATE = """Hi {broker_greeting},
 
 This is {sender_name}, {sender_title} of {company}. We are actively acquiring {asset_label} opportunities{location_phrase} and came across {deal_title}{price_phrase}.
 
-We are specifically interested in structuring an acquisition with seller financing / owner carryback terms{terms_phrase} so the transition is clean, direct, and reliable for the seller.
+We are specifically looking to acquire with zero-down / 100% seller financing (or flexible owner-carryback creative terms){terms_phrase} so the seller gets steady monthly income and a clean, direct closing without bank delays.
 
-Could you let me know if the seller is open to seller financing and share the NDA, financial summary (CIM / P&L / rent roll), or preferred next steps? If seller financing is not on the table, a quick "no" is totally fine too so I don't clutter your inbox.
+Could you let me know if the seller is open to zero-down seller financing (or owner-carry terms) and send over the NDA, financial summary (CIM / P&L / rent roll), or preferred next steps? If seller financing is off the table, a quick "no" is totally fine so I don't clutter your inbox.
 
 Thank you for your time — hope to hear back soon.
 
@@ -33,9 +33,9 @@ Best regards,
 
 DEFAULT_FOLLOWUP_TEMPLATE = """Hi {broker_greeting},
 
-Just following up on my earlier note regarding {deal_title}. {company} is still actively acquiring {asset_label} deals with seller financing / owner carryback terms, and we can move straight to NDA and paperwork if the seller is open to terms.
+Just following up on my earlier note regarding {deal_title}. {company} prioritizes zero-down / 100% seller-financed {asset_label} acquisitions (and flexible owner-carry deals), and we can move straight to NDA and paperwork if the seller is open to terms.
 
-Are they open to discussing seller financing, or should I take this one off my list?
+Are they open to zero-down or seller financing, or should I take this one off my list?
 
 Thanks,
 {sender_name}
@@ -163,7 +163,8 @@ def pursue_due_deals(conn, *, dry_run: bool = False, max_sends: int | None = Non
     if remaining <= 0:
         return {"sent": 0, "skipped_cap": True, "errors": []}
 
-    due = acq_store.deals_due_for_pursuit(conn, limit=remaining, max_steps=3)
+    zero_down_only = os.environ.get("ACQ_ZERO_DOWN_ONLY", "0").strip() == "1"
+    due = acq_store.deals_due_for_pursuit(conn, limit=remaining, max_steps=3, zero_down_only=zero_down_only)
     sent = 0
     errors: list[str] = []
     for deal in due:

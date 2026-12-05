@@ -84,11 +84,11 @@ def _stage_badge(stage: str) -> tuple[str, str]:
     return table.get(stage, (stage.upper(), "#1f2937"))
 
 
-def _render_acquisitions_page(stage_filter: str = "") -> str:
+def _render_acquisitions_page(stage_filter: str = "", zero_down_filter: bool = False) -> str:
     conn = acq_store.connect()
     try:
         stats = acq_store.summary_stats(conn)
-        deals = acq_store.list_deals(conn, stage=stage_filter or None, limit=250)
+        deals = acq_store.list_deals(conn, stage=stage_filter or None, zero_down_only=zero_down_filter, limit=250)
         runs = acq_store.recent_runs(conn, limit=12)
     finally:
         conn.close()
@@ -96,6 +96,7 @@ def _render_acquisitions_page(stage_filter: str = "") -> str:
     enabled = _cfg("ACQ_AUTOPILOT_ENABLED", "0") == "1"
     regions = _cfg("ACQ_REGIONS", "Michigan, Midwest")
     asset_focus = _cfg("ACQ_ASSET_FOCUS", "both")
+    zero_down_only = _cfg("ACQ_ZERO_DOWN_ONLY", "0") == "1"
     max_price = _cfg("ACQ_MAX_PRICE", "")
     daily_cap = _cfg("ACQ_DAILY_SEND_CAP", "15")
     scan_hours = _cfg("ACQ_SCAN_INTERVAL_HOURS", "6")
@@ -115,18 +116,22 @@ def _render_acquisitions_page(stage_filter: str = "") -> str:
     )
 
     tabs = [
-        ("", f"All ({stats['total']})"),
-        ("interested", f"Ready for Paperwork ({stats['interested']})"),
-        ("info_requested", f"Info / NDA ({stats['info_requested']})"),
-        ("under_contract", f"Under Contract ({stats['under_contract']})"),
-        ("pursuing", f"Pursuing ({stats['pursuing']})"),
-        ("queued", f"Queued ({stats['queued']})"),
-        ("declined", f"Declined / No ({stats['declined']})"),
+        ("", False, f"All ({stats['total']})"),
+        ("", True, f"★ Zero-Down Priority ({stats.get('zero_down', 0)})"),
+        ("interested", False, f"Ready for Paperwork ({stats['interested']})"),
+        ("info_requested", False, f"Info / NDA ({stats['info_requested']})"),
+        ("under_contract", False, f"Under Contract ({stats['under_contract']})"),
+        ("pursuing", False, f"Pursuing ({stats['pursuing']})"),
+        ("queued", False, f"Queued ({stats['queued']})"),
+        ("declined", False, f"Declined / No ({stats['declined']})"),
     ]
-    filter_html = "".join(
-        f'<a class="btn secondary" style="padding:8px 12px;font-size:13px;{"background:#000;border:2px solid #fff;" if stage_filter == key else ""}" href="/acquisitions{"?stage=" + key if key else ""}">{html.escape(label)}</a>'
-        for key, label in tabs
-    )
+    filter_parts = []
+    for key, is_zd_tab, label in tabs:
+        is_active = (zero_down_filter and is_zd_tab) or (not zero_down_filter and not is_zd_tab and stage_filter == key)
+        href = "/acquisitions?filter=zero_down" if is_zd_tab else ("/acquisitions?stage=" + key if key else "/acquisitions")
+        extra = "background:#000;border:2px solid #fff;" if is_active else ("background:#000;border:1px solid #00c4bf;" if is_zd_tab else "")
+        filter_parts.append(f'<a class="btn secondary" style="padding:8px 12px;font-size:13px;{extra}" href="{href}">{html.escape(label)}</a>')
+    filter_html = "".join(filter_parts)
 
     rows_html = ""
     for d in deals:
@@ -170,12 +175,13 @@ def _render_acquisitions_page(stage_filter: str = "") -> str:
         row_highlight = "background:rgba(12,124,89,.32);" if stage == "interested" else (
             "background:rgba(21,101,192,.28);" if stage == "under_contract" else ""
         )
+        zd_badge = '<span style="display:inline-block;margin-left:6px;padding:3px 8px;border-radius:6px;font-size:11px;font-weight:900;background:#000000;color:#00c4bf;border:1px solid #00c4bf">★ ZERO-DOWN PRIORITY</span>' if d.get("zero_down") else ""
         cf_html = f'<div style="font-size:12px">CF/NOI: {cf}</div>' if cf else ""
         sig_html = f'<div style="font-size:11px;opacity:.9">{signals}</div>' if signals else ""
         loc_html = f" · {loc}" if loc else ""
         rows_html += (
             f'<tr style="{row_highlight}">'
-            f'<td><span style="display:inline-block;padding:3px 8px;border-radius:6px;font-size:11px;font-weight:800;background:{b_color};color:#fff;border:1px solid rgba(255,255,255,.5)">{html.escape(b_label)}</span>'
+            f'<td><span style="display:inline-block;padding:3px 8px;border-radius:6px;font-size:11px;font-weight:800;background:{b_color};color:#fff;border:1px solid rgba(255,255,255,.5)">{html.escape(b_label)}</span>{zd_badge}'
             f'<div style="margin-top:6px">{title_link}</div>'
             f'<div style="font-size:12px;opacity:.9">{asset_lbl} · {platform}{loc_html}</div></td>'
             f'<td><strong>{price}</strong>{cf_html}'
@@ -209,6 +215,8 @@ def _render_acquisitions_page(stage_filter: str = "") -> str:
     opt_both = " selected" if asset_focus == "both" else ""
     opt_biz = " selected" if asset_focus == "business" else ""
     opt_re = " selected" if asset_focus == "real_estate" else ""
+    opt_zd_prio = " selected" if not zero_down_only else ""
+    opt_zd_only = " selected" if zero_down_only else ""
 
     body = (
         f"<!doctype html><html lang='en'><head><meta charset='utf-8'>"
@@ -249,6 +257,7 @@ def _render_acquisitions_page(stage_filter: str = "") -> str:
 </section>
 
 <div class="cards">
+  <div class="card" style="background:#000000;border:2px solid #00c4bf"><strong>{stats.get('zero_down', 0)}</strong>★ Zero-Down Priority</div>
   <div class="card" style="background:#0c7c59"><strong>{stats['interested']}</strong>Ready for Paperwork (YES)</div>
   <div class="card"><strong>{stats['info_requested']}</strong>Info / NDA Requested</div>
   <div class="card"><strong>{stats['under_contract']}</strong>Under Contract</div>
@@ -283,6 +292,13 @@ def _render_acquisitions_page(stage_filter: str = "") -> str:
           <option value="both"{opt_both}>Businesses + Commercial / Rental Real Estate</option>
           <option value="business"{opt_biz}>Businesses Only</option>
           <option value="real_estate"{opt_re}>Real Estate Only</option>
+        </select>
+      </div>
+      <div class="acq-field">
+        <label for="acq-zd-mode">Financing Priority Filter</label>
+        <select id="acq-zd-mode" name="zero_down_only">
+          <option value="0"{opt_zd_prio}>Zero-Down Priority First, Then Seller Financing</option>
+          <option value="1"{opt_zd_only}>Strict Zero-Down / 100% Seller Financing ONLY</option>
         </select>
       </div>
       <div class="acq-field">
@@ -446,7 +462,8 @@ async function setStage(dealId, stage) {{
 @bp.route("/acquisitions")
 def acquisitions_page():
     stage = (request.args.get("stage") or "").strip().lower()
-    return Response(_render_acquisitions_page(stage_filter=stage), mimetype="text/html")
+    zd_only = (request.args.get("filter") or "").strip().lower() == "zero_down"
+    return Response(_render_acquisitions_page(stage_filter=stage, zero_down_filter=zd_only), mimetype="text/html")
 
 
 @bp.route("/api/acquisitions/summary")
@@ -529,6 +546,7 @@ def acquisitions_save_settings():
     updates = {
         "ACQ_REGIONS": regions or "Michigan, Midwest",
         "ACQ_ASSET_FOCUS": asset_focus,
+        "ACQ_ZERO_DOWN_ONLY": "1" if str(data.get("zero_down_only", "0")).strip() in ("1", "true", "True") else "0",
         "ACQ_MAX_PRICE": max_price,
         "ACQ_DAILY_SEND_CAP": daily_cap,
         "ACQ_SCAN_INTERVAL_HOURS": scan_hours,

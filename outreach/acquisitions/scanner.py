@@ -68,15 +68,26 @@ _SKIP_EMAIL_DOMAINS = frozenset({
     "twitter.com", "instagram.com", "youtube.com", "duckduckgo.com",
 })
 
+_ZERO_DOWN_RE = re.compile(
+    r"\b(zero[\s-]+down|0\s*%?\s*down|\$0\s*down|no\s+money\s+down|no\s+cash\s+down|"
+    r"nothing\s+down|no\s+down\s+payment|without\s+a\s+down\s+payment|"
+    r"100\s*%\s*(?:seller|owner)\s+financ(?:ing|ed)|100\s*%\s*(?:seller|owner)\s+carry|"
+    r"100\s*%\s*financing|full\s+(?:seller|owner)\s+financ(?:ing|ed)|"
+    r"seller\s+will\s+carry\s+100|owner\s+will\s+carry\s+100|"
+    r"zero\s+cash\s+out\s+of\s+pocket|take\s+over\s+payments|"
+    r"subject[\s-]+to\s+(?:existing|mortgage|financing)|lease[\s-]+option|master\s+lease)\b",
+    re.I,
+)
+
 DEFAULT_BROKERAGE_QUERIES = (
-    'site:bizbuysell.com "seller financing" {region}',
-    'site:bizquest.com "seller financing" {region}',
+    'site:bizbuysell.com ("zero down" OR "no money down" OR "100% seller financing" OR "seller financing") {region}',
+    'site:bizquest.com ("zero down" OR "no money down" OR "100% seller financing" OR "seller financing") {region}',
+    'site:loopnet.com ("zero down" OR "no money down" OR "100% owner financing" OR "owner financing" OR "seller financing") {region}',
+    'site:crexi.com ("zero down" OR "100% seller financing" OR "owner financing" OR "seller financing") {region}',
+    '"business for sale" ("zero down" OR "no money down" OR "100% seller financing") {region}',
+    '"owner financing" OR "land contract" OR "subject to" ("zero down" OR "no money down") real estate {region}',
     'site:businessesforsale.com "seller financing" {region}',
-    'site:loopnet.com "owner financing" OR "seller financing" {region}',
-    'site:crexi.com "seller financing" OR "owner financing" {region}',
-    '"business for sale" "seller financing" {region} email',
-    '"land contract" OR "owner financing" commercial rental property {region}',
-    '"business broker" "seller financing" {region}',
+    '"business broker" "seller financing" OR "owner carry" {region}',
 )
 
 
@@ -105,13 +116,24 @@ _NEGATIVE_FINANCING_RE = re.compile(
 )
 
 
+def is_zero_down(text: str) -> bool:
+    """Return True when listing/terms indicate zero-down, 100% seller carry, or creative zero-cash structure."""
+    blob = str(text or "")
+    if _NEGATIVE_FINANCING_RE.search(blob):
+        return False
+    return bool(_ZERO_DOWN_RE.search(blob))
+
+
 def score_seller_financing(text: str) -> tuple[int, list[str]]:
-    """Deterministically score seller-financing fit (0-100) from verified listing text."""
+    """Deterministically score seller-financing & zero-down priority (0-100)."""
     blob = str(text or "")
     if _NEGATIVE_FINANCING_RE.search(blob):
         return 0, []
     score = 0
     matched: list[str] = []
+    if _ZERO_DOWN_RE.search(blob):
+        score += 45
+        matched.append("ZERO DOWN PRIORITY")
     for pattern, weight, label in _FINANCING_WEIGHTS:
         if re.search(pattern, blob, re.I):
             score += weight
@@ -291,6 +313,8 @@ def inspect_listing_url(
         "terms_note": terms_note,
         "financing_score": score,
         "financing_signals": ", ".join(signals),
+        "zero_down": 1 if is_zero_down(combined) else 0,
+        "priority_tier": "zero_down" if is_zero_down(combined) else ("seller_financing" if score >= 35 else "standard"),
         "broker_name": "",
         "broker_email": best_email,
         "email_status": email_status,
@@ -317,10 +341,12 @@ def _active_criteria() -> dict[str, Any]:
         for q in re.split(r"[;\n]+", os.environ.get("ACQ_CUSTOM_QUERIES", ""))
         if q.strip()
     ]
+    zero_down_only = os.environ.get("ACQ_ZERO_DOWN_ONLY", "0").strip() == "1"
     return {
         "regions": regions,
         "focus": focus,
         "max_price": max_price,
+        "zero_down_only": zero_down_only,
         "custom_urls": custom_urls,
         "custom_queries": custom_queries,
     }
@@ -339,7 +365,7 @@ def build_scan_queries() -> list[str]:
     return queries
 
 
-def run_brokerage_scan(conn, *, max_queries: int = 4, max_per_query: int = 8) -> dict[str, Any]:
+def run_brokerage_scan(conn, *, max_queries: int = 6, max_per_query: int = 8) -> dict[str, Any]:
     """Scan configured brokerage URLs + live seller-financing queries and persist deals."""
     started = datetime.now().isoformat(timespec="seconds")
     crit = _active_criteria()
@@ -387,6 +413,8 @@ def run_brokerage_scan(conn, *, max_queries: int = 4, max_per_query: int = 8) ->
                 if crit["focus"] != "both" and deal["asset_type"] != crit["focus"]:
                     continue
                 if crit["max_price"] and deal.get("asking_price_num") and deal["asking_price_num"] > crit["max_price"]:
+                    continue
+                if crit["zero_down_only"] and not deal.get("zero_down"):
                     continue
                 # Keep listings that clearly indicate seller financing OR have direct broker contact
                 if deal["financing_score"] < 15 and not deal["broker_email"]:
@@ -456,8 +484,10 @@ def import_deals_text(conn, raw_text: str, *, verify_dns: bool = True) -> dict[s
             "asking_price_num": parse_price_number(price),
             "cash_flow": norm.get("cash_flow") or norm.get("noi") or "",
             "terms_note": terms,
-            "financing_score": max(score, 50),
+            "financing_score": max(score, 85 if is_zero_down(f"{title} {terms}") else 50),
             "financing_signals": ", ".join(signals) or "manual target",
+            "zero_down": 1 if is_zero_down(f"{title} {terms}") else 0,
+            "priority_tier": "zero_down" if is_zero_down(f"{title} {terms}") else ("seller_financing" if score >= 35 else "standard"),
             "broker_name": norm.get("broker") or norm.get("broker_name") or "",
             "broker_email": email,
             "email_status": email_status,

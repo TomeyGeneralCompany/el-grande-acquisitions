@@ -217,5 +217,75 @@ class AcquisitionsTestCase(unittest.TestCase):
             self.assertEqual(mock_tick.call_count, 1)
 
 
+
+    def test_zero_down_priority_queue_strict_filter_and_urgent_alert(self) -> None:
+        from acquisitions import notifier, pursuer, scanner, store as acq_store
+        from sequencer.mailer import SendResult
+        from webui.app import app
+
+        self.assertTrue(scanner.is_zero_down("Profitable Car Wash — 100% seller financing, zero down!"))
+        self.assertTrue(scanner.is_zero_down("4-plex rental property subject-to existing mortgage"))
+        self.assertFalse(scanner.is_zero_down("Cash only — no seller financing, zero down not accepted"))
+
+        conn = acq_store.connect()
+        try:
+            csv_text = (
+                "title,asking_price,broker_email,listing_url,terms\n"
+                "Standard Seller Finance Diner,$350000,standard@broker.test,https://www.bizbuysell.com/diner/1/,Seller financing available 25 percent down\n"
+                "Zero Down Storage Facility,$480000,zerodown@broker.test,https://www.loopnet.com/storage/2/,100% seller financing zero down retiring owner\n"
+            )
+            imp = scanner.import_deals_text(conn, csv_text, verify_dns=False)
+            self.assertEqual(imp["new"], 2)
+
+            # With max_sends=1, Zero-Down deal MUST be pursued first ahead of standard seller financing
+            sent_targets: list[str] = []
+            def _fake_send(to_addr, subject, body, **kwargs):
+                sent_targets.append(to_addr)
+                return SendResult(status="sent", message_id="<zd-1@tomey>")
+
+            with patch("sequencer.mailer.send_email", side_effect=_fake_send):
+                res = pursuer.pursue_due_deals(conn, max_sends=1)
+                self.assertEqual(res["sent"], 1)
+                self.assertEqual(sent_targets, ["zerodown@broker.test"])
+
+            # Strict ACQ_ZERO_DOWN_ONLY=1 skips the remaining standard deal
+            os.environ["ACQ_ZERO_DOWN_ONLY"] = "1"
+            with patch("sequencer.mailer.send_email", side_effect=_fake_send):
+                res2 = pursuer.pursue_due_deals(conn, max_sends=5)
+                self.assertEqual(res2["sent"], 0)
+
+            # Zero-down YES reply dispatches [ZERO-DOWN PRIORITY] email & urgent push
+            zd_deal = [d for d in acq_store.list_deals(conn, zero_down_only=True)][0]
+            self.assertEqual(zd_deal["zero_down"], 1)
+            os.environ["ACQ_PUSH_URL"] = "https://ntfy.sh/test-tomey-zd"
+            with patch("sequencer.mailer.send_email", return_value=SendResult(status="sent")) as m_mail, \
+                 patch("httpx.post", return_value=MagicMock(status_code=200)) as m_push:
+                ok = notifier.send_owner_alert(
+                    zd_deal,
+                    "interested",
+                    "Re: Zero Down Storage Facility",
+                    "Yes! Owner is open to zero down 100% seller financing. Let's sign paperwork.",
+                )
+                self.assertTrue(ok)
+                self.assertIn("[ZERO-DOWN PRIORITY]", m_mail.call_args.args[1])
+                self.assertEqual(m_push.call_args.kwargs["headers"]["Priority"], "urgent")
+        finally:
+            conn.close()
+
+        # Verify /acquisitions?filter=zero_down only displays zero-down deal + badge
+        client = app.test_client()
+        r_zd = client.get("/acquisitions?filter=zero_down")
+        self.assertEqual(r_zd.status_code, 200)
+        body = r_zd.get_data(as_text=True)
+        self.assertIn("Zero Down Storage Facility", body)
+        self.assertIn("ZERO-DOWN PRIORITY", body)
+        self.assertNotIn("Standard Seller Finance Diner", body)
+
+        # Save strict zero-down toggle via settings API
+        r_save = client.post("/api/acquisitions/settings", json={"zero_down_only": "1", "regions": "Michigan"})
+        self.assertEqual(r_save.status_code, 200)
+        self.assertEqual(os.environ.get("ACQ_ZERO_DOWN_ONLY"), "1")
+
+
 if __name__ == "__main__":
     unittest.main()

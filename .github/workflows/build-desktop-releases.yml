@@ -15,7 +15,7 @@ permissions:
   contents: write
 
 env:
-  APP_VERSION: "0.19.0"
+  APP_VERSION: "0.19.1"
 
 jobs:
   build-windows:
@@ -135,19 +135,19 @@ jobs:
           cd release-assets
           sha256sum * > SHA256SUMS.txt
           ls -lh
-      - name: Publish unified GitHub Release v0.19.0
+      - name: Publish unified GitHub Release v0.19.1
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v0.19.0
-          name: El Grande Acquisitions v0.19.0 — Personal 24/7 Seller-Financing Edition
+          tag_name: v0.19.1
+          name: El Grande Acquisitions v0.19.1 — Zero-Down & Seller-Financing Priority Edition
           body: |
-            Personal **El Grande Acquisitions v0.19.0** by **Tomey General Company LLC** — includes everything in El Grande PLUS 24/7 Business Brokerage & Real Estate Seller-Financing Scanner, Automated Inquiry Pursuer, IMAP YES/NO Reply Monitor & Instant Owner Alerts.
+            Personal **El Grande Acquisitions v0.19.1** by **Tomey General Company LLC** — includes everything in El Grande PLUS 24/7 Business Brokerage & Real Estate Seller-Financing Scanner, Automated Inquiry Pursuer, IMAP YES/NO Reply Monitor & Instant Owner Alerts.
 
             ### Downloads
-            - **Windows 10/11 (One-Click Installer):** `El-Grande-Windows-v0.19.0-Setup.exe` *(or `El-Grande-Windows-v0.19.0-Portable.zip` for USB/portable)*
-            - **macOS (Apple Silicon / Mac):** `El-Grande-macOS-v0.19.0.dmg` *(open DMG → drag **El Grande** to Applications)*
-            - **ChromeOS (Intel & ARM Chromebooks):** `El-Grande-ChromeOS-v0.19.0.deb` *(enable Linux in ChromeOS Settings → double-click `.deb` in Files → "Install with Linux")*
-            - **Linux / Zorin OS / Ubuntu / Debian:** `el-grande_0.19.0_all.deb`
+            - **Windows 10/11 (One-Click Installer):** `El-Grande-Windows-v0.19.1-Setup.exe` *(or `El-Grande-Windows-v0.19.1-Portable.zip` for USB/portable)*
+            - **macOS (Apple Silicon / Mac):** `El-Grande-macOS-v0.19.1.dmg` *(open DMG → drag **El Grande** to Applications)*
+            - **ChromeOS (Intel & ARM Chromebooks):** `El-Grande-ChromeOS-v0.19.1.deb` *(enable Linux in ChromeOS Settings → double-click `.deb` in Files → "Install with Linux")*
+            - **Linux / Zorin OS / Ubuntu / Debian:** `el-grande_0.19.1_all.deb`
             - **Android Phone APK:** See [el-grande-android releases](https://github.com/TomeyGeneralCompany/el-grande-android/releases/latest)
 
             *(For local Qwen3 AI on Windows/macOS/ChromeOS/Linux, install [Ollama](https://ollama.com) once and run `ollama pull qwen3:4b`.)*

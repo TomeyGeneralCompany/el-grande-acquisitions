@@ -24,6 +24,8 @@ CREATE TABLE IF NOT EXISTS acquisition_deals (
     terms_note TEXT NOT NULL DEFAULT '',
     financing_score INTEGER NOT NULL DEFAULT 0,
     financing_signals TEXT NOT NULL DEFAULT '',
+    zero_down INTEGER NOT NULL DEFAULT 0,
+    priority_tier TEXT NOT NULL DEFAULT 'standard',
     broker_name TEXT NOT NULL DEFAULT '',
     broker_email TEXT NOT NULL DEFAULT '',
     email_status TEXT NOT NULL DEFAULT 'unknown',
@@ -86,6 +88,11 @@ def connect() -> sqlite3.Connection:
 
 def ensure_tables(conn: sqlite3.Connection) -> None:
     conn.executescript(DDL)
+    cols = {row[1] for row in conn.execute("PRAGMA table_info(acquisition_deals)").fetchall()}
+    if "zero_down" not in cols:
+        conn.execute("ALTER TABLE acquisition_deals ADD COLUMN zero_down INTEGER NOT NULL DEFAULT 0")
+    if "priority_tier" not in cols:
+        conn.execute("ALTER TABLE acquisition_deals ADD COLUMN priority_tier TEXT NOT NULL DEFAULT 'standard'")
 
 
 def _now() -> str:
@@ -132,6 +139,9 @@ def upsert_deal(conn: sqlite3.Connection, deal: dict[str, Any], *, now: str | No
                 str(deal.get("terms_note") or "").strip(),
                 int(deal.get("financing_score") or 0),
                 str(deal.get("financing_signals") or "").strip(),
+                1 if deal.get("zero_down") else 0,
+                1 if deal.get("zero_down") else 0,
+                str(deal.get("priority_tier") or "standard").strip(),
                 str(deal.get("broker_name") or "").strip(),
                 new_email,
                 new_status or "unknown",
@@ -148,9 +158,10 @@ def upsert_deal(conn: sqlite3.Connection, deal: dict[str, Any], *, now: str | No
         """INSERT INTO acquisition_deals (
                deal_key, title, asset_type, platform, listing_url, location,
                asking_price, asking_price_num, cash_flow, terms_note,
-               financing_score, financing_signals, broker_name, broker_email,
-               email_status, broker_phone, excerpt, stage, discovered_at, updated_at
-           ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+               financing_score, financing_signals, zero_down, priority_tier,
+               broker_name, broker_email, email_status, broker_phone, excerpt,
+               stage, discovered_at, updated_at
+           ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
         (
             key,
             str(deal.get("title") or "Untitled Opportunity").strip()[:220],
@@ -164,6 +175,8 @@ def upsert_deal(conn: sqlite3.Connection, deal: dict[str, Any], *, now: str | No
             str(deal.get("terms_note") or "").strip()[:240],
             int(deal.get("financing_score") or 0),
             str(deal.get("financing_signals") or "").strip()[:300],
+            1 if deal.get("zero_down") else 0,
+            str(deal.get("priority_tier") or ("zero_down" if deal.get("zero_down") else "standard")).strip()[:32],
             str(deal.get("broker_name") or "").strip()[:120],
             str(deal.get("broker_email") or "").strip()[:200],
             str(deal.get("email_status") or "unknown").strip(),
@@ -178,14 +191,29 @@ def upsert_deal(conn: sqlite3.Connection, deal: dict[str, Any], *, now: str | No
     return int(cur.lastrowid), True
 
 
-def list_deals(conn: sqlite3.Connection, *, stage: str = "", limit: int = 200) -> list[dict[str, Any]]:
+def list_deals(
+    conn: sqlite3.Connection,
+    *,
+    stage: str = "",
+    zero_down_only: bool = False,
+    limit: int = 200,
+) -> list[dict[str, Any]]:
     ensure_tables(conn)
     sql = "SELECT * FROM acquisition_deals"
+    clauses: list[str] = []
     params: list[Any] = []
     if stage and stage != "all":
-        sql += " WHERE stage = ?"
+        clauses.append("stage = ?")
         params.append(stage)
-    sql += " ORDER BY CASE stage WHEN 'interested' THEN 0 WHEN 'info_requested' THEN 1 WHEN 'under_contract' THEN 2 WHEN 'pursuing' THEN 3 WHEN 'queued' THEN 4 ELSE 5 END, financing_score DESC, updated_at DESC LIMIT ?"
+    if zero_down_only:
+        clauses.append("zero_down = 1")
+    if clauses:
+        sql += " WHERE " + " AND ".join(clauses)
+    sql += (
+        " ORDER BY CASE stage WHEN 'interested' THEN 0 WHEN 'info_requested' THEN 1 "
+        "WHEN 'under_contract' THEN 2 WHEN 'pursuing' THEN 3 WHEN 'queued' THEN 4 ELSE 5 END, "
+        "zero_down DESC, financing_score DESC, updated_at DESC LIMIT ?"
+    )
     params.append(max(1, int(limit)))
     return [dict(r) for r in conn.execute(sql, params).fetchall()]
 
@@ -212,17 +240,25 @@ def update_deal_stage(conn: sqlite3.Connection, deal_id: int, stage: str, *, not
     conn.commit()
 
 
-def deals_due_for_pursuit(conn: sqlite3.Connection, *, now: str | None = None, limit: int = 10, max_steps: int = 3) -> list[dict[str, Any]]:
+def deals_due_for_pursuit(
+    conn: sqlite3.Connection,
+    *,
+    now: str | None = None,
+    limit: int = 10,
+    max_steps: int = 3,
+    zero_down_only: bool = False,
+) -> list[dict[str, Any]]:
     ensure_tables(conn)
     ts = now or _now()
+    zd_clause = " AND zero_down = 1" if zero_down_only else ""
     rows = conn.execute(
-        """SELECT * FROM acquisition_deals
+        f"""SELECT * FROM acquisition_deals
            WHERE stage IN ('queued', 'pursuing')
              AND broker_email != ''
              AND email_status IN ('valid', 'manual', 'unknown')
              AND step_sent < ?
-             AND (next_send_at = '' OR next_send_at <= ?)
-           ORDER BY financing_score DESC, step_sent ASC, id ASC
+             AND (next_send_at = '' OR next_send_at <= ?){zd_clause}
+           ORDER BY zero_down DESC, financing_score DESC, step_sent ASC, id ASC
            LIMIT ?""",
         (int(max_steps), ts, max(1, int(limit))),
     ).fetchall()
@@ -376,6 +412,7 @@ def summary_stats(conn: sqlite3.Connection) -> dict[str, int]:
         "info_requested": 0,
         "under_contract": 0,
         "declined": 0,
+        "zero_down": 0,
         "with_email": 0,
         "sent_today": sent_today_count(conn),
     }
@@ -385,6 +422,8 @@ def summary_stats(conn: sqlite3.Connection) -> dict[str, int]:
         counts["total"] += n
         if st in counts:
             counts[st] = n
+    row_zd = conn.execute("SELECT COUNT(*) FROM acquisition_deals WHERE zero_down = 1 AND stage NOT IN ('declined', 'opt_out')").fetchone()
+    counts["zero_down"] = int(row_zd[0] or 0)
     row_em = conn.execute("SELECT COUNT(*) FROM acquisition_deals WHERE broker_email != ''").fetchone()
     counts["with_email"] = int(row_em[0] or 0)
     return counts
