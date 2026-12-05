@@ -118,7 +118,7 @@ class AcquisitionsTestCase(unittest.TestCase):
                 "Midwest Self-Storage 42 Units,$450000,broker@example.com,231-555-0199,"
                 "https://www.loopnet.com/Listing/self-storage-seller-financing/12345/,Manistee MI,real_estate\n"
             )
-            imp = scanner.import_deals_text(conn, csv_text)
+            imp = scanner.import_deals_text(conn, csv_text, verify_dns=False)
             self.assertEqual(imp["new"], 1)
 
             deals = acq_store.list_deals(conn)
