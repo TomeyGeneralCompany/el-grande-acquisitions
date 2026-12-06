@@ -26,7 +26,7 @@ import threading
 import time
 import webbrowser
 
-APP_VERSION = "0.24.0"
+APP_VERSION = "0.25.0"
 DESK_URL = "http://127.0.0.1:8765"
 
 

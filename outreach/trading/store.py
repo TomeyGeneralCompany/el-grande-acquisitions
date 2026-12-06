@@ -109,6 +109,17 @@ CREATE TABLE IF NOT EXISTS trading_position_peaks (
     updated_at TEXT NOT NULL DEFAULT ''
 );
 
+CREATE TABLE IF NOT EXISTS trading_macro_state (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    regime TEXT NOT NULL DEFAULT 'BALANCED',
+    summary TEXT NOT NULL DEFAULT '',
+    vix REAL NOT NULL DEFAULT 16.0,
+    vol_stop_mult REAL NOT NULL DEFAULT 1.0,
+    macro_json TEXT NOT NULL DEFAULT '{}',
+    sec_8k_json TEXT NOT NULL DEFAULT '[]',
+    updated_at TEXT NOT NULL DEFAULT ''
+);
+
 CREATE INDEX IF NOT EXISTS idx_trading_orders_created ON trading_orders(created_at);
 CREATE INDEX IF NOT EXISTS idx_trading_orders_symbol ON trading_orders(symbol);
 """
@@ -119,6 +130,10 @@ _WL_MIGRATIONS: tuple[tuple[str, str], ...] = (
     ("rvol", "REAL NOT NULL DEFAULT 1.0"),
     ("atr_pct", "REAL NOT NULL DEFAULT 0.0"),
     ("conviction", "INTEGER NOT NULL DEFAULT 0"),
+    ("intel_score", "INTEGER NOT NULL DEFAULT 0"),
+    ("catalyst_summary", "TEXT NOT NULL DEFAULT ''"),
+    ("days_to_cover", "REAL NOT NULL DEFAULT 0.0"),
+    ("sector", "TEXT NOT NULL DEFAULT ''"),
 )
 
 _POS_MIGRATIONS: tuple[tuple[str, str], ...] = (
@@ -238,6 +253,10 @@ def update_watchlist_quote(
     rvol: float = 1.0,
     atr_pct: float = 0.0,
     conviction: int = 0,
+    intel_score: int = 0,
+    catalyst_summary: str = "",
+    days_to_cover: float = 0.0,
+    sector: str = "",
 ) -> None:
     ensure_tables(conn)
     ts = _now()
@@ -247,6 +266,7 @@ def update_watchlist_quote(
         """UPDATE trading_watchlist
            SET last_price = ?, change_pct = ?, sma20 = ?, sma50 = ?,
                vwap = ?, rvol = ?, atr_pct = ?, rsi14 = ?, conviction = ?,
+               intel_score = ?, catalyst_summary = ?, days_to_cover = ?, sector = ?,
                last_signal = ?, signal_reason = ?, updated_at = ?
            WHERE symbol = ?""",
         (
@@ -259,6 +279,10 @@ def update_watchlist_quote(
             round(float(atr_pct), 2),
             round(float(rsi14), 2),
             int(conviction),
+            int(intel_score),
+            str(catalyst_summary or "")[:260],
+            round(float(days_to_cover), 2),
+            str(sector or "")[:60],
             str(signal or "HOLD").upper()[:12],
             str(reason or "")[:240],
             ts,
@@ -659,3 +683,70 @@ def sim_withdraw_to_base(conn: sqlite3.Connection, retain_base_usd: float = 1.0)
     )
     conn.commit()
     return swept
+
+
+# --- Live Cross-Asset Macro & SEC 8-K Intelligence Snapshot ---
+
+def save_macro_state(
+    conn: sqlite3.Connection,
+    macro: dict[str, Any],
+    sec_recent: list[dict[str, Any]] | None = None,
+) -> None:
+    import json
+    ensure_tables(conn)
+    ts = _now()
+    conn.execute(
+        """INSERT INTO trading_macro_state (id, regime, summary, vix, vol_stop_mult, macro_json, sec_8k_json, updated_at)
+           VALUES (1, ?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(id) DO UPDATE SET
+             regime = excluded.regime,
+             summary = excluded.summary,
+             vix = excluded.vix,
+             vol_stop_mult = excluded.vol_stop_mult,
+             macro_json = excluded.macro_json,
+             sec_8k_json = excluded.sec_8k_json,
+             updated_at = excluded.updated_at""",
+        (
+            str(macro.get("regime") or "BALANCED"),
+            str(macro.get("summary") or "")[:240],
+            float(macro.get("vix") or 16.0),
+            float(macro.get("vol_stop_mult") or 1.0),
+            json.dumps(macro or {}),
+            json.dumps((sec_recent or [])[:15]),
+            ts,
+        ),
+    )
+    conn.commit()
+
+
+def load_macro_state(conn: sqlite3.Connection) -> dict[str, Any]:
+    import json
+    ensure_tables(conn)
+    row = conn.execute("SELECT * FROM trading_macro_state WHERE id = 1").fetchone()
+    if not row:
+        return {
+            "regime": "BALANCED",
+            "summary": "Click Scan Movers & Signals Now to pull live VIX, Oil, 10Y Yield, SEC 8-K & News",
+            "vix": 16.0,
+            "vol_stop_mult": 1.0,
+            "signals": {},
+            "sec_recent": [],
+            "updated_at": "",
+        }
+    try:
+        macro = json.loads(row["macro_json"] or "{}")
+    except Exception:
+        macro = {}
+    try:
+        sec_recent = json.loads(row["sec_8k_json"] or "[]")
+    except Exception:
+        sec_recent = []
+    return {
+        "regime": str(row["regime"] or "BALANCED"),
+        "summary": str(row["summary"] or ""),
+        "vix": float(row["vix"] or 16.0),
+        "vol_stop_mult": float(row["vol_stop_mult"] or 1.0),
+        "signals": macro.get("signals") or {},
+        "sec_recent": sec_recent,
+        "updated_at": str(row["updated_at"] or ""),
+    }

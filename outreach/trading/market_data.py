@@ -413,6 +413,8 @@ def evaluate_intraday_signal(
     allow_short: bool = True,
     bench_ret_short: float = 0.0,
     bench_ret_session: float = 0.0,
+    intel_score: int = 0,
+    squeeze_fuel: bool = False,
 ) -> dict[str, Any]:
     """Multi-factor 2-way intraday quant signal (LONG, SHORT, or HOLD) + Conviction Score (-100..+100)."""
     if not bars:
@@ -528,30 +530,48 @@ def evaluate_intraday_signal(
         elif last < vwap_val or v_accel >= 1.50:
             h_score -= 10 if alpha_short <= 0 else 0
 
+        # 5. Real-World Dispersed Knowledge Fusion (SEC 8-K + Live News + Macro/Commodity + Short Squeeze)
+        intel_adj = max(-25, min(25, int(round(int(intel_score or 0) * 0.65))))
+        if squeeze_fuel and flow >= 0.15 and alpha_short > 0.25:
+            intel_adj = min(30, intel_adj + 8)
+        h_score += intel_adj
+
         if not clean_pd:
             h_score = int(h_score * 0.5)
         score = max(-100, min(100, h_score))
 
-        if score >= 60 and eff >= 0.40 and flow >= 0.15 and alpha_short >= 0.35 and clean_pd:
+        # Hard real-data catalyst protection: never buy into bankruptcy/offering/delisting or short a buyout/FDA approval
+        severe_bear_catalyst = int(intel_score or 0) <= -24
+        severe_bull_catalyst = int(intel_score or 0) >= 22
+        intel_tag = f" · Intel {intel_score:+d}" if intel_score else ""
+
+        # Confirm short-term structure alignment (EMA9 vs EMA21) unless backed by strong live catalyst
+        bull_struct = (e9 >= e21) or (int(intel_score or 0) >= 14)
+        bear_struct = (e9 <= e21) or (int(intel_score or 0) <= -14)
+        if score >= 68 and eff >= 0.45 and flow >= 0.18 and alpha_short >= 0.50 and bull_struct and clean_pd and not severe_bear_catalyst:
             signal = "BUY"
             reason = (
                 f"HAYEK LONG (Score {score:+d}): α30m {alpha_short:+.2f}%, Eff {eff:.2f}, "
-                f"Flow {flow:+.2f}, VolAccel {v_accel:.1f}x > VWAP ${vwap_val:.2f}."
+                f"Flow {flow:+.2f}, VolAccel {v_accel:.1f}x{intel_tag}."
             )
-        elif allow_short and score <= -60 and eff >= 0.40 and flow <= -0.15 and alpha_short <= -0.35 and clean_pd:
+        elif allow_short and score <= -68 and eff >= 0.45 and flow <= -0.18 and alpha_short <= -0.50 and bear_struct and clean_pd and not severe_bull_catalyst:
             signal = "SHORT"
             reason = (
                 f"HAYEK SHORT (Score {score:+d}): α30m {alpha_short:+.2f}%, Eff {eff:.2f}, "
-                f"Flow {flow:+.2f}, VolAccel {v_accel:.1f}x < VWAP ${vwap_val:.2f}."
+                f"Flow {flow:+.2f}, VolAccel {v_accel:.1f}x{intel_tag}."
             )
         elif not allow_short and score <= -50 and flow <= -0.15:
             signal = "SELL"
-            reason = f"HAYEK EXIT (Score {score:+d}): α30m {alpha_short:+.2f}%, Flow {flow:+.2f} (shorting off)."
+            reason = f"HAYEK EXIT (Score {score:+d}): α30m {alpha_short:+.2f}%, Flow {flow:+.2f}{intel_tag} (shorting off)."
         else:
+            veto_tag = (
+                " [distress-veto]" if severe_bear_catalyst else
+                (" [buyout/catalyst-veto]" if severe_bull_catalyst else "")
+            )
             distort_tag = " [spike-filtered]" if not clean_pd else ""
             reason = (
                 f"Hayek α30m {alpha_short:+.2f}% · Eff {eff:.2f} · Flow {flow:+.2f} · "
-                f"VolAccel {v_accel:.1f}x · Score {score:+d}{distort_tag}"
+                f"VolAccel {v_accel:.1f}x{intel_tag} · Score {score:+d}{distort_tag}{veto_tag}"
             )
     elif strat == "orb_breakout":
         if last > orb_hi and last > vwap_val and rvol >= 1.4 and r7 <= 78:

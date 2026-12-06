@@ -25,7 +25,7 @@ import httpx
 from config import SMTP
 from core.logbook import get_logger
 from sequencer import mailer
-from trading import broker, market_data, screener, store as trading_store
+from trading import broker, intelligence, market_data, screener, store as trading_store
 
 log = get_logger(__name__)
 
@@ -84,6 +84,7 @@ def active_rules() -> dict[str, Any]:
         "is_short_term": strategy in market_data.SHORT_TERM_STRATEGIES,
         "allow_short": _cfg_bool("TRADING_ALLOW_SHORT", True),
         "discover_movers": _cfg_bool("TRADING_DISCOVER_MOVERS", True),
+        "use_live_intel": _cfg_bool("TRADING_USE_LIVE_INTEL", True),
         "include_leveraged": _cfg_bool("TRADING_INCLUDE_LEVERAGED", True),
         "sizing_mode": sizing_mode,
         "position_size_pct": _cfg_float("TRADING_POSITION_SIZE_PCT", 45.0, 1.0, 99.0),
@@ -252,6 +253,29 @@ def scan_watchlist(
                 trading_store.upsert_watchlist_symbol(conn, m["symbol"], m["label"], is_mover=True)
                 movers_added += 1
 
+        # Pull live Cross-Asset Macro Regime & SEC EDGAR 8-K Material Events once per scan
+        macro_data: dict[str, Any] = {}
+        sec_by_sym: dict[str, dict[str, Any]] = {}
+        sec_recent: list[dict[str, Any]] = []
+        if rules["use_live_intel"]:
+            try:
+                macro_data = intelligence.fetch_macro_regime(client=client)
+                sec_pack = intelligence.fetch_recent_sec_8k(client=client)
+                sec_by_sym = sec_pack.get("by_symbol") or {}
+                sec_recent = sec_pack.get("recent") or []
+                trading_store.save_macro_state(conn, macro_data, sec_recent)
+                if do_discover:
+                    injected = 0
+                    for ev in sec_recent:
+                        if abs(int(ev.get("score") or 0)) >= 12 and injected < 4:
+                            trading_store.upsert_watchlist_symbol(
+                                conn, ev["symbol"], f"SEC 8-K: {ev['summary'][:45]}", is_mover=True
+                            )
+                            movers_added += 1
+                            injected += 1
+            except Exception as exc:
+                log.debug("Live macro/SEC intelligence skipped: %s", exc)
+
         bench_short, bench_sess = 0.0, 0.0
         cached_spy: tuple[list[dict[str, float]], str] | None = None
         if strat == "hayek_price_discovery":
@@ -263,6 +287,15 @@ def scan_watchlist(
         watchlist = trading_store.list_watchlist(conn, active_only=True)
         for item in watchlist:
             sym = item["symbol"]
+            intel: dict[str, Any] = {}
+            if rules["use_live_intel"]:
+                try:
+                    intel = intelligence.gather_ticker_intelligence(
+                        sym, macro=macro_data, sec_by_symbol=sec_by_sym, client=client
+                    )
+                except Exception as exc:
+                    log.debug("Ticker intelligence skipped for %s: %s", sym, exc)
+
             if use_intraday:
                 if sym == "SPY" and cached_spy is not None:
                     bars, source = cached_spy
@@ -277,6 +310,8 @@ def scan_watchlist(
                     allow_short=rules["allow_short"],
                     bench_ret_short=bench_short if sym != "SPY" else 0.0,
                     bench_ret_session=bench_sess if sym != "SPY" else 0.0,
+                    intel_score=int(intel.get("intel_score") or 0),
+                    squeeze_fuel=bool(intel.get("squeeze_fuel")),
                 )
             else:
                 closes, source = market_data.fetch_daily_closes(sym, client=client)
@@ -297,6 +332,10 @@ def scan_watchlist(
                 atr_pct=sig.get("atr_pct", 0.0),
                 rsi14=sig["rsi14"],
                 conviction=sig.get("conviction", 0),
+                intel_score=int(intel.get("intel_score") or 0),
+                catalyst_summary=str(intel.get("summary") or ""),
+                days_to_cover=float(intel.get("days_to_cover") or 0.0),
+                sector=str(intel.get("sector") or ""),
                 signal=sig["signal"],
                 reason=f"[{source}] {sig['reason']}",
             )
@@ -589,22 +628,24 @@ def run_tick(conn=None, *, force: bool = False, ignore_market_hours: bool = Fals
             peak_price = trading_store.update_position_peak(conn, sym, pos_side, cur_price)
             wl_sig = str((wl_map.get(sym) or {}).get("last_signal") or "HOLD")
 
-            # Trailing stop check (only after trade moved into positive territory or off peak!)
-            trail_pct = rules["trailing_stop_pct"]
+            macro_state = trading_store.load_macro_state(conn) if rules["use_live_intel"] else {}
+            vol_mult = float(macro_state.get("vol_stop_mult") or 1.0)
+            eff_stop_loss = round(abs(rules["stop_loss_pct"]) * vol_mult, 2)
+            trail_pct = round(abs(rules["trailing_stop_pct"]) * vol_mult, 2) if rules["trailing_stop_pct"] > 0 else 0.0
             trailing_hit = False
             if trail_pct > 0 and peak_price > 0 and cur_price > 0:
-                if pos_side == "long" and peak_price > entry_price * 1.003:
+                if pos_side == "long" and peak_price > entry_price * 1.015:
                     drawdown = ((peak_price - cur_price) / peak_price) * 100.0
                     trailing_hit = drawdown >= trail_pct
-                elif pos_side == "short" and peak_price < entry_price * 0.997:
+                elif pos_side == "short" and peak_price < entry_price * 0.985:
                     bounce = ((cur_price - peak_price) / peak_price) * 100.0
                     trailing_hit = bounce >= trail_pct
 
             exit_reason = ""
             if near_close:
                 exit_reason = "End-of-Day flat (closing intraday position before 4:00 PM ET bell)"
-            elif plpc <= -abs(rules["stop_loss_pct"]):
-                exit_reason = f"Stop-Loss hit ({plpc:.2f}% <= -{rules['stop_loss_pct']:.1f}%)"
+            elif plpc <= -eff_stop_loss:
+                exit_reason = f"Stop-Loss hit ({plpc:.2f}% <= -{eff_stop_loss:.1f}%)"
             elif plpc >= abs(rules["take_profit_pct"]):
                 exit_reason = f"Take-Profit target hit ({plpc:+.2f}% >= +{rules['take_profit_pct']:.1f}%)"
             elif trailing_hit:
@@ -761,4 +802,6 @@ def companion_snapshot(conn) -> dict[str, Any]:
         "daily_target_usd": rules["daily_target_usd"],
         "vault_total_usd": trading_store.total_swept_profit(conn, mode=rules["mode"]),
         "target_hit_today": trading_store.target_hit_today(conn, mode=rules["mode"]),
+        "macro_regime": trading_store.load_macro_state(conn).get("regime", "BALANCED"),
+        "vix": trading_store.load_macro_state(conn).get("vix", 16.0),
     }

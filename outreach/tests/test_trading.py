@@ -37,6 +37,7 @@ class TradingTestCase(unittest.TestCase):
         os.environ["TRADING_MODE"] = "sim"
         os.environ["TRADING_STRATEGY"] = "momentum_sma"
         os.environ["TRADING_DISCOVER_MOVERS"] = "0"
+        os.environ["TRADING_USE_LIVE_INTEL"] = "0"
         os.environ["TRADING_SIZING_MODE"] = "fixed_usd"
         os.environ["TRADING_MAX_ORDER_USD"] = "500"
         os.environ["TRADING_MIN_CASH_RESERVE_USD"] = "5000"
@@ -304,6 +305,7 @@ class TradingTestCase(unittest.TestCase):
             "strategy": "intraday_scalp_both",
             "allow_short": "1",
             "discover_movers": "0",
+            "use_live_intel": "0",
             "include_leveraged": "1",
             "sizing_mode": "pct_equity",
             "position_size_pct": "50",
@@ -447,6 +449,7 @@ class TradingTestCase(unittest.TestCase):
             "strategy": "hayek_price_discovery",
             "allow_short": "1",
             "discover_movers": "0",
+            "use_live_intel": "0",
             "sizing_mode": "pct_equity",
             "position_size_pct": "50",
             "max_order_usd": "500",
@@ -510,6 +513,116 @@ class TradingTestCase(unittest.TestCase):
         r_sw = client.post("/api/trading/sweep")
         self.assertEqual(r_sw.status_code, 200)
         self.assertTrue(r_sw.get_json()["ok"])
+
+
+    def test_v25_live_intelligence_sec_macro_catalyst_veto_and_backtester(self) -> None:
+        from trading import backtester, intelligence, market_data, store as trading_store
+        from webui.app import app
+
+        intelligence.clear_caches()
+
+        # 1. Headline catalyst scoring (FDA approval / buyout vs bankruptcy / offering)
+        sc_bull, hl_b = intelligence.score_headline_text(["Company wins FDA approval and raises guidance"])
+        self.assertGreaterEqual(sc_bull, 30)
+        self.assertIn("FDA approval", hl_b)
+
+        sc_bear, _ = intelligence.score_headline_text(["Firm files Chapter 11 bankruptcy after SEC investigation"])
+        self.assertLessEqual(sc_bear, -35)
+
+        # 2. Cross-asset Hayekian macro-sector tailwind mapping
+        oil_up_macro = {"oil_change_pct": 3.5, "vix": 17.0, "vix_change_pct": -1.0, "tnx_change_pct": 0.2}
+        tw_oil, note_oil = intelligence.compute_macro_sector_tailwind("STNG", "Energy", "Marine Transportation", oil_up_macro)
+        self.assertGreaterEqual(tw_oil, 10)
+        self.assertIn("Oil tailwind", note_oil)
+
+        stress_macro = {"oil_change_pct": -2.5, "vix": 27.5, "vix_change_pct": 14.0, "tnx_change_pct": 3.0}
+        tw_sqqq, _ = intelligence.compute_macro_sector_tailwind("SQQQ", "", "", stress_macro)
+        self.assertGreaterEqual(tw_sqqq, 10)
+
+        # 3. SEC EDGAR Form 8-K parser (distress item 1.03 vs material agreement 1.01)
+        sec_payload = {
+            "hits": {
+                "hits": [
+                    {"_source": {"display_names": ["Alpha Tankers (ATNK) (CIK 000111)"], "items": ["1.01", "2.02"], "file_date": "2026-12-06"}},
+                    {"_source": {"display_names": ["Distressed Corp (DSTR) (CIK 000222)"], "items": ["1.03", "3.01"], "file_date": "2026-12-06"}},
+                ]
+            }
+        }
+        mock_sec = MagicMock(status_code=200)
+        mock_sec.json.return_value = sec_payload
+        with patch("httpx.Client.get", return_value=mock_sec):
+            sec_res = intelligence.fetch_recent_sec_8k()
+        self.assertIn("ATNK", sec_res["by_symbol"])
+        self.assertGreater(sec_res["by_symbol"]["ATNK"]["score"], 0)
+        self.assertLessEqual(sec_res["by_symbol"]["DSTR"]["score"], -30)
+
+        # 4. Hard Fundamental Catalyst Veto inside Hayekian Price-Discovery
+        bull = [{"o": 100.0, "h": 100.2, "l": 99.8, "c": 100.0, "v": 100000.0} for _ in range(25)]
+        px = 100.0
+        for i in range(8):
+            px += 0.45
+            bull.append({"o": px - 0.35, "h": px + 0.05, "l": px - 0.40, "c": px, "v": 300000.0 if i >= 4 else 150000.0})
+
+        # Normal bull + short-squeeze fuel -> BUY
+        sig_ok = market_data.evaluate_intraday_signal(
+            bull, strategy="hayek_price_discovery", allow_short=True, intel_score=14, squeeze_fuel=True
+        )
+        self.assertEqual(sig_ok["signal"], "BUY")
+
+        # Same bull chart but severe distress/offering/bankruptcy filing (-30) -> VETOED!
+        sig_veto = market_data.evaluate_intraday_signal(
+            bull, strategy="hayek_price_discovery", allow_short=True, intel_score=-30
+        )
+        self.assertEqual(sig_veto["signal"], "HOLD")
+        self.assertIn("distress-veto", sig_veto["reason"])
+
+        # 5. Real-Data Walk-Forward Backtester & /api/trading/backtest + /api/trading/intel + /trading UI
+        # Build 65-bar trend + pullback series for deterministic backtest
+        spy_bars = [{"o": 500.0, "h": 500.2, "l": 499.8, "c": 500.0, "v": 100000.0} for _ in range(65)]
+        nvda_bars = [{"o": 100.0, "h": 100.2, "l": 99.8, "c": 100.0, "v": 100000.0} for _ in range(30)]
+        p_val = 100.0
+        for i in range(20):
+            p_val += 0.55
+            nvda_bars.append({"o": p_val - 0.4, "h": p_val + 0.1, "l": p_val - 0.45, "c": p_val, "v": 350000.0})
+        for i in range(15):
+            p_val -= 0.45
+            nvda_bars.append({"o": p_val + 0.3, "h": p_val + 0.35, "l": p_val - 0.1, "c": p_val, "v": 250000.0})
+
+        def _fake_hist(sym, interval="5m", client=None):
+            return (spy_bars, "yahoo_5m") if sym == "SPY" else (nvda_bars, "yahoo_5m")
+
+        conn = trading_store.connect()
+        try:
+            trading_store.save_macro_state(
+                conn,
+                {"regime": "RISK_OFF", "vix": 22.4, "vol_stop_mult": 1.15, "signals": {"vix": {"label": "Cboe VIX", "price": 22.4, "change_pct": 6.0}}},
+                sec_res["recent"],
+            )
+            with patch("trading.market_data.fetch_intraday_bars", side_effect=_fake_hist):
+                bt = backtester.run_real_data_backtest(
+                    conn, symbols=["NVDA"], strategy="hayek_price_discovery", starting_cash=100.0
+                )
+            self.assertTrue(bt["ok"])
+            self.assertGreaterEqual(bt["bars_replayed"], 30)
+            self.assertGreaterEqual(bt["trades_count"], 1)
+        finally:
+            conn.close()
+
+        client = app.test_client()
+        with patch("trading.market_data.fetch_intraday_bars", side_effect=_fake_hist):
+            r_bt = client.post("/api/trading/backtest", json={"symbols": ["NVDA"], "strategy": "hayek_price_discovery", "starting_cash": 100})
+        self.assertEqual(r_bt.status_code, 200)
+        self.assertTrue(r_bt.get_json()["ok"])
+
+        r_intel = client.get("/api/trading/intel")
+        self.assertEqual(r_intel.status_code, 200)
+        self.assertEqual(r_intel.get_json()["macro"]["regime"], "RISK_OFF")
+
+        r_html = client.get("/trading")
+        self.assertEqual(r_html.status_code, 200)
+        self.assertIn(b"REGIME: RISK_OFF", r_html.data)
+        self.assertIn(b"Real-Data Historical Backtester", r_html.data)
+        self.assertIn(b"Alpha Tankers", r_html.data)
 
 
 if __name__ == "__main__":

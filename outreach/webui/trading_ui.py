@@ -18,7 +18,7 @@ from typing import Any
 
 from flask import Blueprint, Response, jsonify, request
 
-from trading import broker, engine, store as trading_store
+from trading import backtester, broker, engine, store as trading_store
 from webui.theme import EL_GRANDE_CSS, shell_close, shell_open
 
 _DESK_DIR = Path(__file__).resolve().parents[2] / "integrations" / "all_by_devoll"
@@ -48,6 +48,7 @@ _TRADING_KEYS = (
     "TRADING_DAILY_TARGET_USD",
     "TRADING_TARGET_RESET_BASE_USD",
     "TRADING_TARGET_ACTION",
+    "TRADING_USE_LIVE_INTEL",
     "ALPACA_API_KEY",
     "ALPACA_API_SECRET",
 )
@@ -185,6 +186,7 @@ def _render_trading_page() -> str:
         sweeps = trading_store.list_profit_sweeps(conn, mode=mode, limit=15)
         vault_total = trading_store.total_swept_profit(conn, mode=mode)
         target_locked = trading_store.target_hit_today(conn, mode=mode)
+        macro_state = trading_store.load_macro_state(conn)
     finally:
         conn.close()
 
@@ -300,8 +302,22 @@ def _render_trading_page() -> str:
             f"<td><strong>{px}</strong><div style='font-size:11px;color:{chg_col};font-weight:700'>{chg_str}</div></td>"
             f"<td>{tech_col}</td>"
             f"<td>{vol_col}</td>"
-            f"<td><div style='display:flex;align-items:center;gap:6px;flex-wrap:wrap'>{_sig_badge(w.get('last_signal') or 'HOLD')}{_conviction_badge(conv_val)}</div>"
-            f"<div style='font-size:11px;opacity:.9;margin-top:3px'>{html.escape(str(w.get('signal_reason') or 'Click Scan Movers & Signals Now'))}</div></td>"
+            f"<td><div style='display:flex;align-items:center;gap:6px;flex-wrap:wrap'>{_sig_badge(w.get('last_signal') or 'HOLD')}{_conviction_badge(conv_val)}"
+            + (
+                f"<span style='padding:1px 6px;border-radius:4px;background:{('#0c7c59' if int(w.get('intel_score') or 0) > 0 else '#c9031e')};color:#fff;font-size:10px;font-weight:800'>INTEL {int(w.get('intel_score') or 0):+d}</span>"
+                if int(w.get("intel_score") or 0) != 0 else ""
+            )
+            + (
+                f"<span style='padding:1px 6px;border-radius:4px;background:#b45309;color:#fff;font-size:10px;font-weight:800'>SQUEEZE {float(w.get('days_to_cover') or 0):.1f}d</span>"
+                if float(w.get("days_to_cover") or 0) >= 3.0 else ""
+            )
+            + f"</div>"
+            f"<div style='font-size:11px;opacity:.9;margin-top:3px'>{html.escape(str(w.get('signal_reason') or 'Click Scan Movers & Signals Now'))}</div>"
+            + (
+                f"<div style='font-size:11px;color:#93f5ee;margin-top:2px'>{html.escape(str(w.get('catalyst_summary') or ''))}</div>"
+                if w.get("catalyst_summary") else ""
+            )
+            + f"</td>"
             f"<td><div style='display:flex;gap:5px;flex-wrap:wrap'>"
             f"<button type='button' onclick=\"placeOrder('{sym}','buy')\" style='padding:5px 9px;font-size:12px;background:#0c7c59'>Long {order_btn_lbl}</button>"
             f"{short_btn}"
@@ -360,6 +376,44 @@ def _render_trading_page() -> str:
         )
     if not sweep_rows:
         sweep_rows = "<tr><td colspan='5' class='muted'>No profit sweeps yet. When equity hits your $100+ target, positions auto-flatten and profits above $1 sweep here automatically.</td></tr>"
+
+
+    # Build Live Cross-Asset Macro & SEC 8-K Intelligence Card
+    m_regime = str(macro_state.get("regime") or "BALANCED")
+    m_col = "#c9031e" if m_regime in ("HIGH_VOL_STRESS", "RISK_OFF") else ("#0c7c59" if m_regime == "RISK_ON" else "#007a76")
+    macro_chips = ""
+    for mkey in ("vix", "oil", "natgas", "gold", "tnx", "dxy", "btc"):
+        ms = (macro_state.get("signals") or {}).get(mkey)
+        if not ms:
+            continue
+        mc = float(ms.get("change_pct") or 0.0)
+        mc_col = "#7bf5c7" if mc >= 0 else "#ffb3bc"
+        macro_chips += (
+            f"<div style='background:#091114;border:1px solid #00beb6;border-radius:8px;padding:7px 10px;min-width:120px'>"
+            f"<div style='font-size:11px;opacity:.8'>{html.escape(str(ms.get('label') or mkey))}</div>"
+            f"<div style='font-weight:900;font-size:15px'>{float(ms.get('price') or 0):,.2f} "
+            f"<span style='font-size:12px;color:{mc_col}'>{mc:+.2f}%</span></div>"
+            f"</div>"
+        )
+    if not macro_chips:
+        macro_chips = "<div class='muted' style='font-size:13px'>Click <strong>Scan Movers &amp; Signals Now</strong> to fetch live ^VIX, Crude Oil, Natural Gas, Gold, 10Y Treasury Yield, DXY, Bitcoin, and SEC EDGAR Form 8-K filings.</div>"
+
+    sec_rows = ""
+    for ev in (macro_state.get("sec_recent") or [])[:8]:
+        ev_sym = html.escape(str(ev.get("symbol") or ""))
+        ev_sc = int(ev.get("score") or 0)
+        sc_col = "#7bf5c7" if ev_sc > 0 else ("#ffb3bc" if ev_sc < 0 else "#cbd5e1")
+        sec_rows += (
+            f"<tr>"
+            f"<td><strong>{ev_sym}</strong> <span style='font-size:11px;opacity:.8'>{html.escape(str(ev.get('company') or ''))}</span></td>"
+            f"<td style='font-size:12px'>{html.escape(str(ev.get('file_date') or ''))}</td>"
+            f"<td style='font-size:12px'>{html.escape(str(ev.get('summary') or ''))}</td>"
+            f"<td style='color:{sc_col};font-weight:800'>{ev_sc:+d}</td>"
+            f"<td><button type='button' onclick=\"quickAddWatch('{ev_sym}','SEC 8-K')\" style='padding:4px 8px;font-size:11px;background:#007a76'>+ Watch</button></td>"
+            f"</tr>"
+        )
+    if not sec_rows:
+        sec_rows = "<tr><td colspan='5' class='muted'>No SEC EDGAR 8-K filings loaded yet — click <strong>Scan Movers &amp; Signals Now</strong>.</td></tr>"
 
     def _sel(cond: bool) -> str:
         return " selected" if cond else ""
@@ -451,6 +505,34 @@ def _render_trading_page() -> str:
 </div>
 
 <div class="card">
+  <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px">
+    <h2 style="margin:0">Live Cross-Asset Price Signals &amp; SEC EDGAR 8-K Feed</h2>
+    <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+      <span style="padding:4px 10px;border-radius:6px;background:{m_col};color:#fff;font-weight:900;font-size:12px">REGIME: {html.escape(m_regime)}</span>
+      <span class="muted" style="font-size:12px">Stop Volatility Multiplier: {float(macro_state.get('vol_stop_mult') or 1.0):.2f}x</span>
+    </div>
+  </div>
+  <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:10px">{macro_chips}</div>
+  <div style="overflow-x:auto;margin-top:12px">
+    <table class="tr-table">
+      <thead><tr><th>SEC 8-K Ticker</th><th>Filed</th><th>Material Event Items</th><th>Impact</th><th>Track</th></tr></thead>
+      <tbody>{sec_rows}</tbody>
+    </table>
+  </div>
+</div>
+
+<div class="card">
+  <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px">
+    <div>
+      <h2 style="margin:0">Real-Data Historical Backtester (Actual 5-Min Exchange Bars)</h2>
+      <p class="muted" style="margin:4px 0 0">Replays your active strategy chronologically on the last 5 trading days of real 5-minute market bars with slippage, stops, compounding &amp; $100 sweep.</p>
+    </div>
+    <button type="button" onclick="runBacktest()" style="background:#007a76">Run Real-Data Backtest Now</button>
+  </div>
+  <div id="bt-output" class="muted" style="margin-top:10px;font-size:13px">Click <strong>Run Real-Data Backtest Now</strong> to verify empirical win rate, profit factor, drawdown &amp; trades on live exchange history.</div>
+</div>
+
+<div class="card">
   <h2>Open Positions (Long &amp; Short)</h2>
   <div style="overflow-x:auto">
     <table class="tr-table">
@@ -514,6 +596,12 @@ def _render_trading_page() -> str:
         <select name="discover_movers">
           <option value="1"{_sel(bool(rules['discover_movers']))}>Enabled — Auto-Scan Gainers, Losers, Actives &amp; ADRs</option>
           <option value="0"{_sel(not bool(rules['discover_movers']))}>Watchlist Only (Manual Symbols)</option>
+        </select>
+      </label>
+      <label>Live SEC 8-K, News, Short Interest &amp; Macro Data
+        <select name="use_live_intel">
+          <option value="1"{_sel(bool(rules['use_live_intel']))}>Enabled — Fuse SEC 8-K, News, Short Interest &amp; VIX/Oil/10Y</option>
+          <option value="0"{_sel(not bool(rules['use_live_intel']))}>Price &amp; Volume Tape Only</option>
         </select>
       </label>
       <label>2×/3× Leveraged &amp; Inverse ETFs
@@ -702,6 +790,38 @@ async function resetSim(amount) {{
   }});
   if (r.ok) location.reload();
 }}
+async function quickAddWatch(symbol, label) {{
+  const r = await fetch('/api/trading/watchlist', {{
+    method: 'POST', headers: {{'Content-Type': 'application/json'}}, body: JSON.stringify({{symbol, label}})
+  }});
+  if (r.ok) location.reload();
+}}
+async function runBacktest() {{
+  const box = document.getElementById('bt-output');
+  box.textContent = 'Fetching real 5-minute historical exchange bars & replaying strategy… (takes ~5 seconds)';
+  try {{
+    const r = await fetch('/api/trading/backtest', {{
+      method: 'POST', headers: {{'Content-Type': 'application/json'}}, body: JSON.stringify({{}})
+    }});
+    const d = await r.json();
+    if (!r.ok || !d.ok) throw new Error(d.error || 'Backtest failed.');
+    let htmlStr = '<div style="padding:10px;border-radius:8px;background:#091114;border:1px solid #00beb6;color:#fff">'
+      + '<strong>' + d.message + '</strong>'
+      + '<div style="font-size:12px;opacity:.85;margin-top:4px">Symbols: ' + (d.symbols_tested || []).join(', ') + ' · Timeframe: ' + d.timeframe + '</div>';
+    if (d.recent_trades && d.recent_trades.length) {{
+      htmlStr += '<table class="tr-table" style="margin-top:8px"><thead><tr><th>Symbol</th><th>Side</th><th>Entry → Exit</th><th>P&amp;L</th><th>Exit Reason</th></tr></thead><tbody>';
+      for (const tr of d.recent_trades) {{
+        const col = tr.pnl_usd >= 0 ? '#7bf5c7' : '#ffb3bc';
+        htmlStr += '<tr><td><strong>' + tr.symbol + '</strong></td><td>' + tr.side + '</td><td>$' + tr.entry + ' → $' + tr.exit + '</td><td style="color:' + col + ';font-weight:800">$' + (tr.pnl_usd >= 0 ? '+' : '') + tr.pnl_usd.toFixed(2) + ' (' + (tr.pnl_pct >= 0 ? '+' : '') + tr.pnl_pct.toFixed(2) + '%)</td><td style="font-size:12px">' + tr.reason + '</td></tr>';
+      }}
+      htmlStr += '</tbody></table>';
+    }}
+    htmlStr += '</div>';
+    box.innerHTML = htmlStr;
+  }} catch (e) {{
+    box.textContent = 'Backtest error: ' + e.message;
+  }}
+}}
 </script>
 """
         + shell_close()
@@ -797,6 +917,37 @@ def trading_sweep_api():
     return jsonify(res), (200 if res.get("ok") else 400)
 
 
+@bp.route("/api/trading/backtest", methods=["POST"])
+def trading_backtest_api():
+    _sync_trading_env()
+    data = request.get_json(silent=True) or {}
+    syms = data.get("symbols") if isinstance(data.get("symbols"), list) else None
+    strat = str(data.get("strategy") or "").strip() or None
+    try:
+        start_cash = float(data.get("starting_cash") or 100.0)
+    except (ValueError, TypeError):
+        start_cash = 100.0
+    conn = trading_store.connect()
+    try:
+        res = backtester.run_real_data_backtest(
+            conn, symbols=syms, strategy=strat, starting_cash=max(1.0, start_cash)
+        )
+    finally:
+        conn.close()
+    return jsonify(res), (200 if res.get("ok") else 400)
+
+
+@bp.route("/api/trading/intel")
+def trading_intel_api():
+    _sync_trading_env()
+    conn = trading_store.connect()
+    try:
+        macro = trading_store.load_macro_state(conn)
+    finally:
+        conn.close()
+    return jsonify({"ok": True, "macro": macro})
+
+
 @bp.route("/api/trading/order", methods=["POST"])
 def trading_manual_order_api():
     _sync_trading_env()
@@ -881,6 +1032,7 @@ def trading_save_settings_api():
         "TRADING_DAILY_TARGET_USD": _safe_float(data.get("daily_target_usd"), 100.0, 0.0, 10_000_000.0),
         "TRADING_TARGET_RESET_BASE_USD": _safe_float(data.get("target_reset_base_usd"), 1.0, 1.0, 100_000.0),
         "TRADING_TARGET_ACTION": target_action,
+        "TRADING_USE_LIVE_INTEL": _safe_bool_str(data.get("use_live_intel"), True),
     }
 
     for env_key, field in (("ALPACA_API_KEY", "alpaca_api_key"), ("ALPACA_API_SECRET", "alpaca_api_secret")):
