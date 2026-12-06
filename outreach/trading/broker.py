@@ -1,8 +1,9 @@
-"""Unified brokerage connector: Built-in Cash Simulator ('sim') + Alpaca Paper ('paper') + Alpaca Live ('live')."""
+"""Unified 2-Way (LONG & SHORT) brokerage connector: Built-In Simulator + Alpaca Paper + Alpaca Live."""
 
 from __future__ import annotations
 
 from datetime import datetime
+import math
 import os
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -35,16 +36,29 @@ def alpaca_configured() -> bool:
     return bool(os.environ.get("ALPACA_API_KEY", "").strip() and os.environ.get("ALPACA_API_SECRET", "").strip())
 
 
-def is_us_market_open_clock() -> bool:
-    """Deterministic US equity regular market hours check (Mon-Fri 09:35-15:55 America/New_York)."""
+def now_eastern() -> datetime:
     try:
-        now_et = datetime.now(ZoneInfo("America/New_York"))
+        return datetime.now(ZoneInfo("America/New_York"))
     except Exception:
-        now_et = datetime.now()
+        return datetime.now()
+
+
+def is_us_market_open_clock() -> bool:
+    """US equity regular session hours (Mon-Fri 09:31-15:59 America/New_York)."""
+    now_et = now_eastern()
     if now_et.weekday() >= 5:
         return False
     mins = now_et.hour * 60 + now_et.minute
-    return (9 * 60 + 35) <= mins <= (15 * 60 + 55)
+    return (9 * 60 + 31) <= mins <= (15 * 60 + 59)
+
+
+def is_near_market_close() -> bool:
+    """Return True between 15:50 and 16:00 ET (for End-of-Day intraday flat protection)."""
+    now_et = now_eastern()
+    if now_et.weekday() >= 5:
+        return False
+    mins = now_et.hour * 60 + now_et.minute
+    return (15 * 60 + 50) <= mins <= (16 * 60)
 
 
 def is_market_open(mode: str | None = None) -> bool:
@@ -69,32 +83,26 @@ def get_account(conn, mode: str | None = None) -> dict[str, Any]:
             "connected": False,
             "error": "Enter your Alpaca API Key & Secret in Trading Settings (or switch to Built-In Simulator).",
             "account_label": f"Alpaca {m.upper()} (Not Connected)",
-            "cash": 0.0,
-            "buying_power": 0.0,
-            "equity": 0.0,
-            "last_equity": 0.0,
-            "day_pl": 0.0,
-            "day_pl_pct": 0.0,
-            "total_pl": 0.0,
-            "positions_count": 0,
+            "cash": 0.0, "buying_power": 0.0, "equity": 0.0, "last_equity": 0.0,
+            "day_pl": 0.0, "day_pl_pct": 0.0, "total_pl": 0.0, "positions_count": 0,
+            "shorting_enabled": False, "daytrade_count": 0,
         }
     try:
         r = httpx.get(f"{_ALPACA_URLS[m]}/v2/account", headers=_alpaca_headers(), timeout=10.0)
         if r.status_code != 200:
             return {
-                "mode": m,
-                "connected": False,
+                "mode": m, "connected": False,
                 "error": f"Alpaca HTTP {r.status_code}: {r.text[:140]}",
                 "account_label": f"Alpaca {m.upper()} (Auth Error)",
                 "cash": 0.0, "buying_power": 0.0, "equity": 0.0, "last_equity": 0.0,
                 "day_pl": 0.0, "day_pl_pct": 0.0, "total_pl": 0.0, "positions_count": 0,
+                "shorting_enabled": False, "daytrade_count": 0,
             }
         a = r.json() or {}
         equity = float(a.get("equity") or 0.0)
         last_eq = float(a.get("last_equity") or equity)
         cash = float(a.get("cash") or 0.0)
-        # Enforce cash-only buying power (never margin!)
-        bp = min(cash, float(a.get("non_marginable_buying_power") or cash))
+        bp = float(a.get("buying_power") or cash)
         day_pl = round(equity - last_eq, 2)
         day_pct = round((day_pl / last_eq * 100.0), 2) if last_eq > 0 else 0.0
         return {
@@ -109,15 +117,16 @@ def get_account(conn, mode: str | None = None) -> dict[str, Any]:
             "day_pl_pct": day_pct,
             "total_pl": day_pl,
             "positions_count": 0,
+            "shorting_enabled": bool(a.get("shorting_enabled")),
+            "daytrade_count": int(a.get("daytrade_count") or 0),
         }
     except Exception as exc:
         return {
-            "mode": m,
-            "connected": False,
-            "error": str(exc),
+            "mode": m, "connected": False, "error": str(exc),
             "account_label": f"Alpaca {m.upper()} (Offline)",
             "cash": 0.0, "buying_power": 0.0, "equity": 0.0, "last_equity": 0.0,
             "day_pl": 0.0, "day_pl_pct": 0.0, "total_pl": 0.0, "positions_count": 0,
+            "shorting_enabled": False, "daytrade_count": 0,
         }
 
 
@@ -133,12 +142,15 @@ def list_positions(conn, mode: str | None = None) -> list[dict[str, Any]]:
             return []
         out: list[dict[str, Any]] = []
         for p in r.json() or []:
+            qty_raw = float(p.get("qty") or 0.0)
+            side = str(p.get("side") or ("short" if qty_raw < 0 else "long")).lower()
             out.append({
                 "symbol": str(p.get("symbol") or "").upper(),
-                "qty": round(float(p.get("qty") or 0.0), 6),
+                "side": side,
+                "qty": round(abs(qty_raw), 6),
                 "avg_entry_price": round(float(p.get("avg_entry_price") or 0.0), 4),
                 "current_price": round(float(p.get("current_price") or 0.0), 4),
-                "market_value": round(float(p.get("market_value") or 0.0), 2),
+                "market_value": round(abs(float(p.get("market_value") or 0.0)), 2),
                 "unrealized_pl": round(float(p.get("unrealized_pl") or 0.0), 2),
                 "unrealized_plpc": round(float(p.get("unrealized_plpc") or 0.0) * 100.0, 2),
             })
@@ -146,6 +158,26 @@ def list_positions(conn, mode: str | None = None) -> list[dict[str, Any]]:
     except Exception as exc:
         log.warning("Alpaca list_positions failed: %s", exc)
         return []
+
+
+def is_shortable_on_alpaca(symbol: str, mode: str) -> tuple[bool, str]:
+    """Check Alpaca asset shortability & easy-to-borrow flag before submitting a short sell."""
+    if mode == "sim":
+        return True, "Simulator supports 2-way short selling"
+    if not alpaca_configured():
+        return False, "Alpaca API keys not configured"
+    try:
+        r = httpx.get(f"{_ALPACA_URLS[mode]}/v2/assets/{symbol}", headers=_alpaca_headers(), timeout=8.0)
+        if r.status_code != 200:
+            return False, f"Asset lookup returned HTTP {r.status_code}"
+        a = r.json() or {}
+        if not a.get("tradable"):
+            return False, f"{symbol} is not tradable on Alpaca"
+        if not a.get("shortable") or not a.get("easy_to_borrow"):
+            return False, f"{symbol} is not easy-to-borrow / shortable on Alpaca right now"
+        return True, "Shortable"
+    except Exception as exc:
+        return False, str(exc)
 
 
 def submit_notional_buy(
@@ -156,7 +188,7 @@ def submit_notional_buy(
     ref_price: float,
     mode: str | None = None,
 ) -> tuple[bool, dict[str, Any]]:
-    """Submit a strictly long-only, cash-backed market buy order."""
+    """Submit a market LONG entry (supports fractional shares down to $1.00 on Simulator & Alpaca!)."""
     m = mode or active_mode()
     sym = trading_store.clean_symbol(symbol)
     if m == "sim":
@@ -173,7 +205,7 @@ def submit_notional_buy(
             headers=_alpaca_headers(),
             json={
                 "symbol": sym,
-                "notional": f"{round(float(notional_usd), 2):.2f}",
+                "notional": f"{max(1.0, round(float(notional_usd), 2)):.2f}",
                 "side": "buy",
                 "type": "market",
                 "time_in_force": "day",
@@ -184,10 +216,72 @@ def submit_notional_buy(
             d = r.json() or {}
             qty = float(d.get("filled_qty") or d.get("qty") or (notional_usd / ref_price if ref_price > 0 else 0.0))
             return True, {
-                "symbol": sym,
+                "symbol": sym, "side": "long",
                 "notional_usd": round(float(notional_usd), 2),
                 "qty": round(qty, 6),
                 "fill_price": float(d.get("filled_avg_price") or ref_price),
+                "status": str(d.get("status") or "accepted"),
+                "broker_order_id": str(d.get("id") or ""),
+            }
+        return False, {"error": f"Alpaca HTTP {r.status_code}: {r.text[:160]}"}
+    except Exception as exc:
+        return False, {"error": str(exc)}
+
+
+def submit_short_entry(
+    conn,
+    symbol: str,
+    notional_usd: float,
+    *,
+    ref_price: float,
+    mode: str | None = None,
+) -> tuple[bool, dict[str, Any]]:
+    """Submit a legal SHORT entry (Simulator supports fractional $1+; Alpaca requires whole shortable shares)."""
+    m = mode or active_mode()
+    sym = trading_store.clean_symbol(symbol)
+    if m == "sim":
+        try:
+            fill = trading_store.sim_short(conn, sym, notional_usd, ref_price)
+            return True, {**fill, "status": "filled", "broker_order_id": f"sim-short-{sym}"}
+        except Exception as exc:
+            return False, {"error": str(exc)}
+    if not alpaca_configured():
+        return False, {"error": "Alpaca API keys not configured"}
+    ok_s, why = is_shortable_on_alpaca(sym, m)
+    if not ok_s:
+        return False, {"error": why}
+    if ref_price <= 0:
+        return False, {"error": f"No reference price for {sym}"}
+    # Alpaca short orders require integer whole shares
+    whole_qty = int(math.floor(float(notional_usd) / float(ref_price)))
+    if whole_qty < 1:
+        return False, {
+            "error": (
+                f"Alpaca short-selling requires >= 1 whole share of {sym} (${ref_price:,.2f}). "
+                f"Tip: Trade an inverse ETF like SQQQ/SOXS/TZA/DRIP/KOLD with $1 fractional BUY instead!"
+            )
+        }
+    try:
+        r = httpx.post(
+            f"{_ALPACA_URLS[m]}/v2/orders",
+            headers=_alpaca_headers(),
+            json={
+                "symbol": sym,
+                "qty": str(whole_qty),
+                "side": "sell",
+                "type": "market",
+                "time_in_force": "day",
+            },
+            timeout=12.0,
+        )
+        if r.status_code in (200, 201):
+            d = r.json() or {}
+            px = float(d.get("filled_avg_price") or ref_price)
+            return True, {
+                "symbol": sym, "side": "short",
+                "notional_usd": round(whole_qty * px, 2),
+                "qty": float(whole_qty),
+                "fill_price": px,
                 "status": str(d.get("status") or "accepted"),
                 "broker_order_id": str(d.get("id") or ""),
             }
@@ -203,13 +297,13 @@ def close_position(
     ref_price: float = 0.0,
     mode: str | None = None,
 ) -> tuple[bool, dict[str, Any]]:
-    """Close an open long position cleanly."""
+    """Close an open LONG or SHORT position cleanly (cancels only orders for that symbol)."""
     m = mode or active_mode()
     sym = trading_store.clean_symbol(symbol)
     if m == "sim":
         try:
-            fill = trading_store.sim_sell_all(conn, sym, ref_price)
-            return True, {**fill, "status": "filled", "broker_order_id": f"sim-sell-{sym}"}
+            fill = trading_store.sim_close_position(conn, sym, ref_price)
+            return True, {**fill, "status": "filled", "broker_order_id": f"sim-close-{sym}"}
         except Exception as exc:
             return False, {"error": str(exc)}
     if not alpaca_configured():
@@ -223,6 +317,7 @@ def close_position(
         )
         if r2.status_code in (200, 201, 204):
             d = r2.json() if r2.text and "json" in (r2.headers.get("content-type") or "") else {}
+            trading_store.clear_position_peak(conn, sym)
             return True, {
                 "symbol": sym,
                 "notional_usd": round(float(d.get("notional") or 0.0), 2),

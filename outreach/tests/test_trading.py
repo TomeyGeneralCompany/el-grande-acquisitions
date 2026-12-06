@@ -1,4 +1,12 @@
-"""End-to-end unit tests for El Grande Stock Trader (indicators, guardrails, simulator, Alpaca, UI)."""
+"""End-to-end unit tests for El Grande Stock Trader.
+
+Covers both:
+- Short-term 5-minute 2-way intraday trading (LONG & SHORT, live mover screener,
+  leveraged/inverse ETFs, $1 -> $100 fractional % compounding, trailing stop-loss,
+  Alpaca shortable/ETB checks)
+- Long-term daily strategies (SMA momentum, RSI mean-reversion, Dividend DCA,
+  hard risk guardrails, circuit breaker, UI secret masking, companion feed)
+"""
 
 from __future__ import annotations
 
@@ -28,6 +36,8 @@ class TradingTestCase(unittest.TestCase):
         os.environ["ACQ_ALERT_EMAIL"] = "owner@tomeygeneral.example"
         os.environ["TRADING_MODE"] = "sim"
         os.environ["TRADING_STRATEGY"] = "momentum_sma"
+        os.environ["TRADING_DISCOVER_MOVERS"] = "0"
+        os.environ["TRADING_SIZING_MODE"] = "fixed_usd"
         os.environ["TRADING_MAX_ORDER_USD"] = "500"
         os.environ["TRADING_MIN_CASH_RESERVE_USD"] = "5000"
         os.environ["TRADING_MAX_POSITIONS"] = "4"
@@ -35,17 +45,21 @@ class TradingTestCase(unittest.TestCase):
         os.environ["TRADING_DAILY_LOSS_LIMIT_PCT"] = "2.0"
         os.environ["TRADING_STOP_LOSS_PCT"] = "5.0"
         os.environ["TRADING_TAKE_PROFIT_PCT"] = "10.0"
+        os.environ["TRADING_TRAILING_STOP_PCT"] = "0.0"
+        os.environ["TRADING_FLATTEN_EOD"] = "0"
         (self.tmp / "outreach").mkdir(parents=True, exist_ok=True)
         (self.tmp / "cfg").mkdir(parents=True, exist_ok=True)
 
         import config
         from storage import store as base_store
+
         self._orig_cfg_db = config.DB_PATH
         self._orig_store_db = base_store.DB_PATH
         config.DB_PATH = self.tmp / "outreach" / "leads.db"
         base_store.DB_PATH = config.DB_PATH
 
         import office_settings
+
         self._orig_home_cfg = office_settings.HOME_CONFIG
         office_settings.HOME_CONFIG = self.tmp / "cfg" / "desk.env"
 
@@ -53,6 +67,7 @@ class TradingTestCase(unittest.TestCase):
         import config
         from storage import store as base_store
         import office_settings
+
         office_settings.HOME_CONFIG = self._orig_home_cfg
         config.DB_PATH = self._orig_cfg_db
         base_store.DB_PATH = self._orig_store_db
@@ -126,15 +141,16 @@ class TradingTestCase(unittest.TestCase):
 
         conn = trading_store.connect()
         try:
-            # Verify seeded default watchlist & $25k simulator account
+            # Verify seeded default watchlist & default $100 simulator account, then reset to $25k for legacy test
             wl = trading_store.list_watchlist(conn)
             self.assertGreaterEqual(len(wl), 6)
             acct0 = broker.get_account(conn, mode="sim")
-            self.assertEqual(acct0["equity"], 25000.0)
+            self.assertEqual(acct0["equity"], 100.0)
+            trading_store.sim_reset(conn, 25000.0)
+            self.assertEqual(broker.get_account(conn, mode="sim")["equity"], 25000.0)
 
             # Buy SPY in simulator & test Stop-Loss auto-exit during autopilot tick
             trading_store.sim_buy(conn, "SPY", 500.0, 500.0)  # 1 share @ $500
-            # Drop SPY to $460 (-8% <= -5% stop-loss) while AAPL shows clean uptrend BUY
             uptrend_aapl = [100.0 + i * 0.5 for i in range(45)] + [122.0, 121.0, 122.5, 121.8, 123.0, 122.2, 123.5, 122.8, 124.0, 123.4]
             dropped_spy = [500.0] * 50 + [460.0]
 
@@ -195,7 +211,6 @@ class TradingTestCase(unittest.TestCase):
         r_page = client.get("/trading")
         self.assertEqual(r_page.status_code, 200)
         self.assertIn(b"Stock Trader", r_page.data)
-        # Never leak saved Alpaca secrets into rendered HTML
         self.assertNotIn(b"SUPER_SECRET_VALUE", r_page.data)
         self.assertNotIn(b"PK_HIDDEN_KEY", r_page.data)
 
@@ -210,6 +225,178 @@ class TradingTestCase(unittest.TestCase):
         self.assertIn("trading", comp)
         self.assertEqual(comp["trading"]["mode"], "sim")
         self.assertGreater(comp["trading"]["equity"], 20000.0)
+
+    def test_v23_short_term_intraday_shorting_trailing_stop_and_one_dollar_compounding(self) -> None:
+        from sequencer.mailer import SendResult
+        from trading import broker, engine, market_data, screener, store as trading_store
+        from webui.app import app
+
+        # 1. Verify screener filters SPAC warrants & includes leveraged/inverse ETFs
+        yahoo_payload = {
+            "finance": {
+                "result": [{
+                    "quotes": [
+                        {"symbol": "STNG", "shortName": "Scorpio Tankers Inc", "regularMarketPrice": 62.5, "regularMarketChangePercent": 8.4, "regularMarketVolume": 1500000},
+                        {"symbol": "EVRLW", "shortName": "Bad Warrant", "regularMarketPrice": 2.1, "regularMarketChangePercent": 25.0, "regularMarketVolume": 900000},
+                        {"symbol": "FRO", "shortName": "Frontline plc", "regularMarketPrice": 24.0, "regularMarketChangePercent": -6.2, "regularMarketVolume": 2200000},
+                    ]
+                }]
+            }
+        }
+        mock_y = MagicMock(status_code=200)
+        mock_y.json.return_value = yahoo_payload
+        with patch("trading.screener._fetch_alpaca_movers", return_value=[]), \
+             patch("httpx.Client.get", return_value=mock_y):
+            movers = screener.discover_market_movers(limit=20, include_leveraged=True)
+        syms = [m["symbol"] for m in movers]
+        self.assertIn("STNG", syms)
+        self.assertIn("FRO", syms)
+        self.assertNotIn("EVRLW", syms)  # 5-letter warrant filtered out
+        self.assertIn("SQQQ", syms)      # 3x inverse ETF included
+
+        # 2. Verify 5-min intraday 2-way LONG & SHORT signals (intraday_scalp_both, orb_breakout, vwap_reversion)
+        bull_closes = [100.0, 100.2, 99.9, 100.1, 100.3, 100.0]
+        px = 100.3
+        for i in range(30):
+            px += 0.45 if i % 3 != 1 else -0.35
+            bull_closes.append(round(px, 2))
+        bull_bars = [
+            {"o": c - 0.1, "h": c + 0.2, "l": c - 0.2, "c": c, "v": 450000.0 if i >= 33 else 100000.0}
+            for i, c in enumerate(bull_closes)
+        ]
+        sig_long = market_data.evaluate_intraday_signal(bull_bars, strategy="intraday_scalp_both", allow_short=True)
+        self.assertEqual(sig_long["signal"], "BUY")
+        self.assertGreaterEqual(sig_long["conviction"], 55)
+        sig_orb_long = market_data.evaluate_intraday_signal(bull_bars, strategy="orb_breakout", allow_short=True)
+        self.assertEqual(sig_orb_long["signal"], "BUY")
+
+        bear_closes = [100.0, 99.8, 100.1, 99.9, 99.7, 100.0]
+        px = 99.7
+        for i in range(30):
+            px += -0.45 if i % 3 != 1 else 0.35
+            bear_closes.append(round(px, 2))
+        bear_bars = [
+            {"o": c + 0.1, "h": c + 0.2, "l": c - 0.2, "c": c, "v": 450000.0 if i >= 33 else 100000.0}
+            for i, c in enumerate(bear_closes)
+        ]
+        sig_short = market_data.evaluate_intraday_signal(bear_bars, strategy="intraday_scalp_both", allow_short=True)
+        self.assertEqual(sig_short["signal"], "SHORT")
+        self.assertLessEqual(sig_short["conviction"], -55)
+        sig_orb_short = market_data.evaluate_intraday_signal(bear_bars, strategy="orb_breakout", allow_short=True)
+        self.assertEqual(sig_orb_short["signal"], "SHORT")
+
+        # VWAP reversion extreme flush snapback LONG
+        flush_bars = [{"o": 100.0, "h": 100.3, "l": 99.7, "c": 100.0, "v": 100000.0} for _ in range(30)]
+        for drop in (99.0, 97.8, 96.5, 95.0, 93.2, 91.0):
+            flush_bars.append({"o": drop + 0.5, "h": drop + 0.6, "l": drop - 0.2, "c": drop, "v": 250000.0})
+        sig_rev = market_data.evaluate_intraday_signal(flush_bars, strategy="vwap_reversion", allow_short=True)
+        self.assertEqual(sig_rev["signal"], "BUY")
+
+        # 3. $1.00 -> $100 Challenge via /api/trading/sim/reset + fractional SHORT + compounding + trailing stop
+        client = app.test_client()
+        r_rst = client.post("/api/trading/sim/reset", json={"amount": 1.0})
+        self.assertEqual(r_rst.status_code, 200)
+        self.assertEqual(r_rst.get_json()["amount"], 1.0)
+
+        r_set = client.post("/api/trading/settings", json={
+            "mode": "sim",
+            "strategy": "intraday_scalp_both",
+            "allow_short": "1",
+            "discover_movers": "0",
+            "include_leveraged": "1",
+            "sizing_mode": "pct_equity",
+            "position_size_pct": "50",
+            "max_order_usd": "500",
+            "min_cash_reserve_usd": "0",
+            "max_positions": "5",
+            "max_daily_orders": "20",
+            "stop_loss_pct": "3.0",
+            "take_profit_pct": "25.0",
+            "trailing_stop_pct": "2.0",
+            "daily_loss_limit_pct": "10.0",
+            "flatten_eod": "0",
+            "pdt_guard": "0",
+            "poll_seconds": "60",
+        })
+        self.assertEqual(r_set.status_code, 200)
+
+        conn = trading_store.connect()
+        try:
+            # Verify $1.00 fractional SHORT entry profits when stock drops 10% ($10 -> $9) -> equity grows to $1.10!
+            ok_sh, info_sh = broker.submit_short_entry(conn, "FRO", 1.0, ref_price=10.0, mode="sim")
+            self.assertTrue(ok_sh)
+            self.assertEqual(info_sh["side"], "short")
+            trading_store.update_watchlist_quote(conn, "FRO", last_price=9.0, change_pct=-10.0, sma20=9.5, sma50=9.8, rsi14=32.0, signal="SHORT", reason="Drop")
+            acct_up = broker.get_account(conn, mode="sim")
+            self.assertAlmostEqual(acct_up["equity"], 1.10, places=2)
+            pos_list = broker.list_positions(conn, mode="sim")
+            self.assertEqual(pos_list[0]["side"], "short")
+            self.assertGreater(pos_list[0]["unrealized_pl"], 0.0)
+
+            # Seed trough at $9.00 (+10% gain on short), then bounce price to $9.25 (+2.78% adverse > 2% trailing stop)
+            trading_store.update_position_peak(conn, "FRO", "short", 9.0)
+            bounce_bars = [{"o": 9.25, "h": 9.3, "l": 9.2, "c": 9.25, "v": 100000.0} for _ in range(36)]
+
+            def _fake_intraday(sym, interval="5m", client=None):
+                if sym == "FRO":
+                    return bounce_bars, "yahoo_5m"
+                if sym == "NVDA":
+                    return bull_bars, "yahoo_5m"
+                if sym == "SQQQ":
+                    return bear_bars, "yahoo_5m"
+                return [{"o": 100.0, "h": 100.1, "l": 99.9, "c": 100.0, "v": 50000.0} for _ in range(36)], "yahoo_5m"
+
+            trading_store.upsert_watchlist_symbol(conn, "FRO", "Frontline")
+            trading_store.upsert_watchlist_symbol(conn, "NVDA", "NVIDIA")
+            trading_store.upsert_watchlist_symbol(conn, "SQQQ", "3x Inverse QQQ")
+            os.environ["TRADING_AUTOPILOT_ENABLED"] = "1"
+            with patch("trading.market_data.fetch_intraday_bars", side_effect=_fake_intraday), \
+                 patch("sequencer.mailer.send_email", return_value=SendResult(status="sent")):
+                tick = engine.run_tick(conn, force=True, ignore_market_hours=True)
+                self.assertTrue(tick["ok"])
+                self.assertTrue(any("CLOSE SHORT FRO" in o and "Trailing Stop" in o for o in tick["order_list"]), tick["order_list"])
+                # After covering FRO at $5.20, equity is ~$1.48 and engine enters NVDA LONG (~$1.00 floor)
+                self.assertTrue(any("BUY NVDA" in o or "SHORT SQQQ" in o for o in tick["order_list"]), tick["order_list"])
+
+            # Verify Alpaca shortable/ETB check & whole-share rounding on direct short
+            os.environ["ALPACA_API_KEY"] = "PKTEST12345"
+            os.environ["ALPACA_API_SECRET"] = "SECRETTEST12345"
+            mock_asset = MagicMock(status_code=200)
+            mock_asset.json.return_value = {"tradable": True, "shortable": True, "easy_to_borrow": True}
+            mock_short_ord = MagicMock(status_code=200)
+            mock_short_ord.json.return_value = {"id": "alp-sh-1", "status": "accepted", "qty": "3", "filled_avg_price": "20.0"}
+            with patch("httpx.get", return_value=mock_asset), patch("httpx.post", return_value=mock_short_ord) as m_post:
+                ok_alp_sh, info_alp_sh = broker.submit_short_entry(conn, "FRO", 65.0, ref_price=20.0, mode="paper")
+                self.assertTrue(ok_alp_sh)
+                self.assertEqual(info_alp_sh["broker_order_id"], "alp-sh-1")
+                sent_body = m_post.call_args[1]["json"]
+                self.assertEqual(sent_body["side"], "sell")
+                self.assertEqual(sent_body["qty"], "3")
+        finally:
+            conn.close()
+
+        # Verify manual SHORT order API & rendered v0.23 UI controls
+        trading_store_conn = trading_store.connect()
+        try:
+            trading_store.sim_reset(trading_store_conn, 50.0)
+            trading_store.upsert_watchlist_symbol(trading_store_conn, "TSLA", "Tesla")
+            trading_store.update_watchlist_quote(
+                trading_store_conn, "TSLA", last_price=200.0, change_pct=-4.2,
+                sma20=205.0, sma50=210.0, rsi14=38.0, signal="SHORT", reason="Breakdown",
+                vwap=204.0, rvol=2.1, atr_pct=3.4, conviction=-75,
+            )
+        finally:
+            trading_store_conn.close()
+
+        r_sh = client.post("/api/trading/order", json={"symbol": "TSLA", "side": "short", "notional_usd": "10"})
+        self.assertEqual(r_sh.status_code, 200)
+        self.assertTrue(r_sh.get_json()["ok"])
+
+        r_html = client.get("/trading")
+        self.assertEqual(r_html.status_code, 200)
+        self.assertIn(b"$1 Challenge", r_html.data)
+        self.assertIn(b"SHORT-TERM 5M", r_html.data)
+        self.assertIn(b"Cover Short", r_html.data)
 
 
 if __name__ == "__main__":

@@ -1,14 +1,15 @@
-"""3-tier live equity/ETF market data fetcher & deterministic technical indicators.
+"""Intraday (5m/1m) & Daily live equity/ADR/ETF market data + quantitative indicators.
 
-Sources (tried in order with zero mandatory API keys):
+Data chain (zero mandatory API keys):
   1. Alpaca Market Data API v2 (when ALPACA_API_KEY + ALPACA_API_SECRET are set)
-  2. Yahoo Finance chart API (query2 / query1)
-  3. Nasdaq Historical API (stocks & ETFs)
+  2. Yahoo Finance chart API (query2 / query1) — supports 5-minute intraday OHLCV & daily
+  3. Nasdaq Historical API (daily fallback for stocks & ETFs)
 """
 
 from __future__ import annotations
 
 from datetime import date, timedelta
+import math
 import os
 from typing import Any
 
@@ -23,6 +24,114 @@ _UA = (
     "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 )
 
+SHORT_TERM_STRATEGIES = frozenset({"intraday_scalp_both", "orb_breakout", "vwap_reversion"})
+LONG_TERM_STRATEGIES = frozenset({"momentum_sma", "mean_reversion_rsi", "dividend_dca"})
+
+
+# --- Intraday 5-Min OHLCV Fetchers ---
+
+def _fetch_alpaca_intraday_bars(client: httpx.Client, symbol: str, timeframe: str = "5Min", limit: int = 120) -> list[dict[str, float]]:
+    key = os.environ.get("ALPACA_API_KEY", "").strip()
+    secret = os.environ.get("ALPACA_API_SECRET", "").strip()
+    if not (key and secret):
+        return []
+    start = (date.today() - timedelta(days=5)).isoformat()
+    try:
+        r = client.get(
+            f"https://data.alpaca.markets/v2/stocks/{symbol}/bars",
+            params={"timeframe": timeframe, "start": start, "limit": str(limit), "feed": "iex"},
+            headers={"APCA-API-KEY-ID": key, "APCA-API-SECRET-KEY": secret},
+            timeout=10.0,
+        )
+        if r.status_code != 200:
+            return []
+        bars = (r.json() or {}).get("bars") or []
+        out: list[dict[str, float]] = []
+        for b in bars:
+            c = float(b.get("c") or 0.0)
+            if c > 0:
+                out.append({
+                    "o": float(b.get("o") or c),
+                    "h": float(b.get("h") or c),
+                    "l": float(b.get("l") or c),
+                    "c": c,
+                    "v": float(b.get("v") or 0.0),
+                })
+        return out
+    except Exception as exc:
+        log.debug("Alpaca intraday bars skipped for %s: %s", symbol, exc)
+        return []
+
+
+def _fetch_yahoo_intraday_bars(client: httpx.Client, symbol: str, interval: str = "5m") -> list[dict[str, float]]:
+    for host in ("query2.finance.yahoo.com", "query1.finance.yahoo.com"):
+        try:
+            r = client.get(
+                f"https://{host}/v8/finance/chart/{symbol}",
+                params={"range": "5d", "interval": interval},
+                headers={"User-Agent": _UA, "Accept": "application/json"},
+                timeout=10.0,
+            )
+            if r.status_code != 200:
+                continue
+            chart = (r.json() or {}).get("chart", {}).get("result") or []
+            if not chart:
+                continue
+            q = (chart[0].get("indicators", {}).get("quote") or [{}])[0]
+            opens = q.get("open") or []
+            highs = q.get("high") or []
+            lows = q.get("low") or []
+            closes = q.get("close") or []
+            vols = q.get("volume") or []
+            out: list[dict[str, float]] = []
+            for o, h, l, c, v in zip(opens, highs, lows, closes, vols):
+                if c is None or float(c) <= 0:
+                    continue
+                cf = float(c)
+                out.append({
+                    "o": float(o) if o is not None else cf,
+                    "h": float(h) if h is not None else cf,
+                    "l": float(l) if l is not None else cf,
+                    "c": cf,
+                    "v": float(v) if v is not None else 0.0,
+                })
+            if len(out) >= 15:
+                return out[-160:]
+        except Exception as exc:
+            log.debug("Yahoo intraday %s failed on %s for %s: %s", interval, host, symbol, exc)
+    return []
+
+
+def fetch_intraday_bars(
+    symbol: str,
+    *,
+    interval: str = "5m",
+    client: httpx.Client | None = None,
+) -> tuple[list[dict[str, float]], str]:
+    """Fetch chronological intraday OHLCV bars (Alpaca 5Min -> Yahoo 5m -> Daily fallback)."""
+    sym = str(symbol or "").upper().strip()
+    if not sym:
+        return [], "none"
+    owns = client is None
+    cli = client or httpx.Client(timeout=12.0)
+    try:
+        tf = "1Min" if interval == "1m" else "5Min"
+        bars = _fetch_alpaca_intraday_bars(cli, sym, timeframe=tf)
+        if len(bars) >= 15:
+            return bars, "alpaca_5m"
+        bars = _fetch_yahoo_intraday_bars(cli, sym, interval=interval)
+        if len(bars) >= 15:
+            return bars, f"yahoo_{interval}"
+        closes, src = fetch_daily_closes(sym, client=cli)
+        if closes:
+            return [{"o": c, "h": c, "l": c, "c": c, "v": 1.0} for c in closes], f"{src}_daily"
+        return [], "unavailable"
+    finally:
+        if owns:
+            cli.close()
+
+
+# --- Daily Closes Fetchers ---
 
 def _fetch_alpaca_closes(client: httpx.Client, symbol: str, limit: int = 80) -> list[float]:
     key = os.environ.get("ALPACA_API_KEY", "").strip()
@@ -90,7 +199,6 @@ def _fetch_nasdaq_closes(client: httpx.Client, symbol: str) -> list[float]:
             rows = ((r.json() or {}).get("data") or {}).get("tradesTable", {}).get("rows") or []
             if not rows:
                 continue
-            # Nasdaq returns newest-first; reverse to chronological order
             vals: list[float] = []
             for row in reversed(rows):
                 raw = str(row.get("close") or "").replace("$", "").replace(",", "").strip()
@@ -129,7 +237,7 @@ def fetch_daily_closes(symbol: str, *, client: httpx.Client | None = None) -> tu
             cli.close()
 
 
-# --- Pure-Python Deterministic Technical Indicators ---
+# --- Pure-Python Quantitative Indicators ---
 
 def sma(values: list[float], period: int) -> float:
     if not values:
@@ -138,8 +246,32 @@ def sma(values: list[float], period: int) -> float:
     return round(sum(window) / len(window), 4)
 
 
+def ema(values: list[float], period: int) -> float:
+    if not values:
+        return 0.0
+    k = 2.0 / (period + 1.0)
+    val = float(values[0])
+    for v in values[1:]:
+        val = (float(v) * k) + (val * (1.0 - k))
+    return round(val, 4)
+
+
+def macd_histogram(values: list[float]) -> float:
+    """Fast 12/26/9 MACD histogram measuring momentum acceleration."""
+    if len(values) < 26:
+        return 0.0
+    hist_series: list[float] = []
+    # Compute last 12 MACD values to derive 9-bar signal EMA
+    start_idx = max(26, len(values) - 18)
+    for i in range(start_idx, len(values) + 1):
+        sl = values[:i]
+        hist_series.append(ema(sl, 12) - ema(sl, 26))
+    sig_line = ema(hist_series, 9)
+    return round(hist_series[-1] - sig_line, 5)
+
+
 def rsi(values: list[float], period: int = 14) -> float:
-    """Wilder-style 14-day Relative Strength Index (0-100)."""
+    """Relative Strength Index (0-100)."""
     if len(values) < 2:
         return 50.0
     diffs = [values[i] - values[i - 1] for i in range(1, len(values))]
@@ -154,17 +286,167 @@ def rsi(values: list[float], period: int = 14) -> float:
     return round(100.0 - (100.0 / (1.0 + rs)), 2)
 
 
+def vwap_and_zscore(bars: list[dict[str, float]], session_bars: int = 78) -> tuple[float, float]:
+    """Compute intraday VWAP & price z-score (std devs away from VWAP) over the latest session."""
+    if not bars:
+        return 0.0, 0.0
+    sl = bars[-session_bars:]
+    pv = 0.0
+    tv = 0.0
+    tps: list[float] = []
+    for b in sl:
+        tp = (b["h"] + b["l"] + b["c"]) / 3.0
+        vol = max(1.0, float(b.get("v") or 0.0))
+        pv += tp * vol
+        tv += vol
+        tps.append(tp)
+    vwap_val = pv / tv if tv > 0 else sl[-1]["c"]
+    var = sum((tp - vwap_val) ** 2 for tp in tps) / max(1, len(tps))
+    std = math.sqrt(var)
+    last_c = sl[-1]["c"]
+    z = (last_c - vwap_val) / std if std > 1e-6 else 0.0
+    return round(vwap_val, 4), round(z, 2)
+
+
+def relative_volume(bars: list[dict[str, float]], lookback: int = 24) -> float:
+    """Relative Volume (RVOL): latest non-zero bar volume vs rolling average bar volume."""
+    vols = [float(b.get("v") or 0.0) for b in bars[-lookback:] if float(b.get("v") or 0.0) > 0]
+    if len(vols) < 4:
+        return 1.0
+    cur = vols[-1]
+    avg = sum(vols[:-1]) / len(vols[:-1])
+    return round(cur / avg, 2) if avg > 0 else 1.0
+
+
+def atr_pct(bars: list[dict[str, float]], period: int = 14) -> float:
+    """Average True Range as % of latest close (volatility metric)."""
+    if len(bars) < 3:
+        return 0.0
+    trs: list[float] = []
+    for i in range(1, len(bars)):
+        h, l, pc = bars[i]["h"], bars[i]["l"], bars[i - 1]["c"]
+        trs.append(max(h - l, abs(h - pc), abs(l - pc)))
+    w = trs[-period:]
+    avg_tr = sum(w) / len(w)
+    last_c = bars[-1]["c"]
+    return round((avg_tr / last_c) * 100.0, 2) if last_c > 0 else 0.0
+
+
+def evaluate_intraday_signal(
+    bars: list[dict[str, float]],
+    *,
+    strategy: str = "intraday_scalp_both",
+    allow_short: bool = True,
+) -> dict[str, Any]:
+    """Multi-factor 2-way intraday quant signal (LONG, SHORT, or HOLD) + Conviction Score (-100..+100)."""
+    if not bars:
+        return {
+            "last_price": 0.0, "change_pct": 0.0, "sma20": 0.0, "sma50": 0.0,
+            "vwap": 0.0, "rvol": 1.0, "atr_pct": 0.0, "rsi14": 50.0,
+            "conviction": 0, "signal": "HOLD", "reason": "No intraday bars available.",
+        }
+    closes = [b["c"] for b in bars]
+    last = closes[-1]
+    # Session change: compare latest close against start of recent 78-bar session (or earliest bar)
+    ref_idx = max(0, len(closes) - min(78, len(closes)))
+    ref_px = closes[ref_idx]
+    chg = round(((last - ref_px) / ref_px) * 100.0, 2) if ref_px > 0 else 0.0
+
+    e9 = ema(closes, 9)
+    e21 = ema(closes, 21)
+    s20 = sma(closes, 20)
+    s50 = sma(closes, 50)
+    r7 = rsi(closes, 7)
+    r14 = rsi(closes, 14)
+    hist = macd_histogram(closes)
+    vwap_val, zscore = vwap_and_zscore(bars)
+    rvol = relative_volume(bars)
+    vol_pct = atr_pct(bars)
+
+    # Opening range (first 6 five-minute bars of current session slice)
+    sess = bars[-min(78, len(bars)):]
+    orb_slice = sess[:min(6, len(sess))]
+    orb_hi = max(b["h"] for b in orb_slice)
+    orb_lo = min(b["l"] for b in orb_slice)
+
+    # Deterministic multi-factor conviction score (-100 strong SHORT to +100 strong LONG)
+    score = 0
+    if last > vwap_val:
+        score += 25
+    elif last < vwap_val:
+        score -= 25
+    if e9 > e21:
+        score += 25
+    elif e9 < e21:
+        score -= 25
+    if hist > 0:
+        score += 20
+    elif hist < 0:
+        score -= 20
+    if last > orb_hi:
+        score += 15
+    elif last < orb_lo:
+        score -= 15
+    if rvol >= 1.5:
+        score += 15 if score >= 0 else -15
+    score = max(-100, min(100, score))
+
+    strat = str(strategy or "intraday_scalp_both").strip().lower()
+    signal = "HOLD"
+    reason = f"VWAP ${vwap_val:.2f} (z={zscore:+.1f}) · RVOL {rvol:.1f}x · RSI7 {r7:.0f} · Score {score:+d}"
+
+    if strat == "orb_breakout":
+        if last > orb_hi and last > vwap_val and rvol >= 1.4 and r7 <= 78:
+            signal = "BUY"
+            reason = f"ORB LONG breakout > ${orb_hi:.2f} & VWAP ${vwap_val:.2f} (RVOL {rvol:.1f}x, Score {score:+d})."
+        elif allow_short and last < orb_lo and last < vwap_val and rvol >= 1.4 and r7 >= 22:
+            signal = "SHORT"
+            reason = f"ORB SHORT breakdown < ${orb_lo:.2f} & VWAP ${vwap_val:.2f} (RVOL {rvol:.1f}x, Score {score:+d})."
+        else:
+            reason = f"Inside ORB (${orb_lo:.2f}-${orb_hi:.2f}) · RVOL {rvol:.1f}x · Score {score:+d}."
+    elif strat == "vwap_reversion":
+        if zscore <= -1.8 and r7 <= 25:
+            signal = "BUY"
+            reason = f"Extreme flush snapback LONG (z={zscore:.1f} below VWAP ${vwap_val:.2f}, RSI7 {r7:.0f})."
+        elif allow_short and zscore >= 1.8 and r7 >= 75:
+            signal = "SHORT"
+            reason = f"Overextended spike fade SHORT (z={zscore:+.1f} above VWAP ${vwap_val:.2f}, RSI7 {r7:.0f})."
+        else:
+            reason = f"Near VWAP ${vwap_val:.2f} (z={zscore:+.1f}, RSI7 {r7:.0f}) — waiting for 1.8σ stretch."
+    else:
+        # intraday_scalp_both: fast 2-way VWAP + EMA9/21 + MACD momentum scalp
+        if score >= 55 and last > vwap_val and e9 > e21 and 35 <= r7 <= 78:
+            signal = "BUY"
+            reason = f"SCALP LONG (Score {score:+d}): >VWAP ${vwap_val:.2f}, EMA9>21, RVOL {rvol:.1f}x, RSI7 {r7:.0f}."
+        elif allow_short and score <= -55 and last < vwap_val and e9 < e21 and 22 <= r7 <= 65:
+            signal = "SHORT"
+            reason = f"SCALP SHORT (Score {score:+d}): <VWAP ${vwap_val:.2f}, EMA9<21, RVOL {rvol:.1f}x, RSI7 {r7:.0f}."
+        elif score <= -45 and not allow_short:
+            signal = "SELL"
+            reason = f"Downtrend exit (Score {score:+d}): <VWAP ${vwap_val:.2f}, EMA9<21 (shorting off)."
+
+    return {
+        "last_price": round(last, 4),
+        "change_pct": chg,
+        "sma20": s20,
+        "sma50": s50,
+        "vwap": vwap_val,
+        "rvol": rvol,
+        "atr_pct": vol_pct,
+        "rsi14": r14,
+        "conviction": score,
+        "signal": signal,
+        "reason": reason,
+    }
+
+
 def evaluate_signal(closes: list[float], *, strategy: str = "momentum_sma") -> dict[str, Any]:
-    """Deterministically compute technical indicators & BUY/SELL/HOLD signal for one symbol."""
+    """Deterministically compute long-term daily technical indicators & BUY/SELL/HOLD signal."""
     if not closes:
         return {
-            "last_price": 0.0,
-            "change_pct": 0.0,
-            "sma20": 0.0,
-            "sma50": 0.0,
-            "rsi14": 50.0,
-            "signal": "HOLD",
-            "reason": "No market data available right now.",
+            "last_price": 0.0, "change_pct": 0.0, "sma20": 0.0, "sma50": 0.0,
+            "vwap": 0.0, "rvol": 1.0, "atr_pct": 0.0, "rsi14": 50.0,
+            "conviction": 0, "signal": "HOLD", "reason": "No market data available right now.",
         }
 
     last = float(closes[-1])
@@ -176,12 +458,13 @@ def evaluate_signal(closes: list[float], *, strategy: str = "momentum_sma") -> d
 
     strat = str(strategy or "momentum_sma").strip().lower()
     signal = "HOLD"
+    conviction = 0
     reason = "Waiting for clean setup."
 
     if strat == "dividend_dca":
-        # Holding-company steady cash-sweep accumulator: buys on any non-overbought day (RSI < 72)
         if r14 < 72.0:
             signal = "BUY"
+            conviction = 60
             reason = f"Cash-Sweep DCA active (RSI {r14:.1f} < 72 — steady accumulation)."
         else:
             signal = "HOLD"
@@ -189,19 +472,22 @@ def evaluate_signal(closes: list[float], *, strategy: str = "momentum_sma") -> d
     elif strat == "mean_reversion_rsi":
         if last >= s50 * 0.96 and r14 <= 36.0:
             signal = "BUY"
+            conviction = 75
             reason = f"Oversold dip in uptrend (RSI {r14:.1f} <= 36 near SMA50 ${s50:.2f})."
         elif r14 >= 68.0:
             signal = "SELL"
+            conviction = -65
             reason = f"Mean-reversion profit target reached (RSI {r14:.1f} >= 68)."
         else:
             reason = f"Neutral RSI {r14:.1f} (buy <= 36, take profit >= 68)."
     else:
-        # Default: momentum_sma (SMA 20 > SMA 50 trend-following with RSI overbought guard)
         if last > s20 and s20 > s50 and 38.0 <= r14 <= 68.0:
             signal = "BUY"
+            conviction = 70
             reason = f"Confirmed uptrend: Price ${last:.2f} > SMA20 ${s20:.2f} > SMA50 ${s50:.2f} (RSI {r14:.1f})."
         elif last < s50 and s20 < s50:
             signal = "SELL"
+            conviction = -70
             reason = f"Trend breakdown: Price ${last:.2f} & SMA20 ${s20:.2f} below SMA50 ${s50:.2f}."
         elif r14 > 72.0:
             signal = "HOLD"
@@ -214,7 +500,11 @@ def evaluate_signal(closes: list[float], *, strategy: str = "momentum_sma") -> d
         "change_pct": chg,
         "sma20": s20,
         "sma50": s50,
+        "vwap": s20,
+        "rvol": 1.0,
+        "atr_pct": 0.0,
         "rsi14": r14,
+        "conviction": conviction,
         "signal": signal,
         "reason": reason,
     }

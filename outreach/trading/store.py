@@ -1,4 +1,4 @@
-"""SQLite persistence for El Grande Stock Trader (watchlist, orders, runs, & local simulator)."""
+"""SQLite persistence for El Grande Stock Trader (watchlist, live movers, orders, Long/Short simulator & trailing stops)."""
 
 from __future__ import annotations
 
@@ -10,13 +10,15 @@ from storage import store as base_store
 
 DEFAULT_WATCHLIST: tuple[tuple[str, str], ...] = (
     ("SPY", "S&P 500 Core Index ETF"),
-    ("VOO", "Vanguard S&P 500 Low-Cost ETF"),
-    ("SCHD", "US Dividend Equity Cash-Flow ETF"),
     ("QQQ", "Nasdaq-100 Growth ETF"),
-    ("AAPL", "Apple Inc."),
-    ("MSFT", "Microsoft Corp."),
+    ("TQQQ", "3x Bull Nasdaq-100 (Short-Term)"),
+    ("SQQQ", "3x Inverse Nasdaq-100 (Short Proxy)"),
+    ("SOXL", "3x Bull Semiconductors"),
+    ("SOXS", "3x Inverse Semiconductors"),
     ("NVDA", "NVIDIA Corp."),
-    ("XLE", "Energy Select Sector SPDR ETF"),
+    ("TSLA", "Tesla Inc."),
+    ("SCHD", "US Dividend Equity ETF (Long-Term)"),
+    ("VOO", "Vanguard S&P 500 ETF (Long-Term)"),
 )
 
 DDL = """
@@ -24,11 +26,16 @@ CREATE TABLE IF NOT EXISTS trading_watchlist (
     symbol TEXT PRIMARY KEY,
     label TEXT NOT NULL DEFAULT '',
     active INTEGER NOT NULL DEFAULT 1,
+    is_mover INTEGER NOT NULL DEFAULT 0,
     last_price REAL NOT NULL DEFAULT 0.0,
     change_pct REAL NOT NULL DEFAULT 0.0,
     sma20 REAL NOT NULL DEFAULT 0.0,
     sma50 REAL NOT NULL DEFAULT 0.0,
+    vwap REAL NOT NULL DEFAULT 0.0,
+    rvol REAL NOT NULL DEFAULT 1.0,
+    atr_pct REAL NOT NULL DEFAULT 0.0,
     rsi14 REAL NOT NULL DEFAULT 50.0,
+    conviction INTEGER NOT NULL DEFAULT 0,
     last_signal TEXT NOT NULL DEFAULT 'HOLD',
     signal_reason TEXT NOT NULL DEFAULT '',
     updated_at TEXT NOT NULL DEFAULT ''
@@ -39,7 +46,7 @@ CREATE TABLE IF NOT EXISTS trading_orders (
     symbol TEXT NOT NULL,
     side TEXT NOT NULL,
     mode TEXT NOT NULL DEFAULT 'sim',
-    strategy TEXT NOT NULL DEFAULT 'momentum_sma',
+    strategy TEXT NOT NULL DEFAULT 'intraday_scalp_both',
     notional_usd REAL NOT NULL DEFAULT 0.0,
     qty REAL NOT NULL DEFAULT 0.0,
     fill_price REAL NOT NULL DEFAULT 0.0,
@@ -64,25 +71,47 @@ CREATE TABLE IF NOT EXISTS trading_runs (
 
 CREATE TABLE IF NOT EXISTS trading_sim_state (
     id INTEGER PRIMARY KEY CHECK (id = 1),
-    cash REAL NOT NULL DEFAULT 25000.0,
-    starting_equity REAL NOT NULL DEFAULT 25000.0,
-    day_start_equity REAL NOT NULL DEFAULT 25000.0,
+    cash REAL NOT NULL DEFAULT 100.0,
+    starting_equity REAL NOT NULL DEFAULT 100.0,
+    day_start_equity REAL NOT NULL DEFAULT 100.0,
     day_date TEXT NOT NULL DEFAULT '',
     updated_at TEXT NOT NULL DEFAULT ''
 );
 
 CREATE TABLE IF NOT EXISTS trading_sim_positions (
     symbol TEXT PRIMARY KEY,
+    side TEXT NOT NULL DEFAULT 'long',
     qty REAL NOT NULL DEFAULT 0.0,
     avg_entry_price REAL NOT NULL DEFAULT 0.0,
     last_price REAL NOT NULL DEFAULT 0.0,
+    peak_price REAL NOT NULL DEFAULT 0.0,
     opened_at TEXT NOT NULL DEFAULT '',
+    updated_at TEXT NOT NULL DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS trading_position_peaks (
+    symbol TEXT PRIMARY KEY,
+    side TEXT NOT NULL DEFAULT 'long',
+    peak_price REAL NOT NULL DEFAULT 0.0,
     updated_at TEXT NOT NULL DEFAULT ''
 );
 
 CREATE INDEX IF NOT EXISTS idx_trading_orders_created ON trading_orders(created_at);
 CREATE INDEX IF NOT EXISTS idx_trading_orders_symbol ON trading_orders(symbol);
 """
+
+_WL_MIGRATIONS: tuple[tuple[str, str], ...] = (
+    ("is_mover", "INTEGER NOT NULL DEFAULT 0"),
+    ("vwap", "REAL NOT NULL DEFAULT 0.0"),
+    ("rvol", "REAL NOT NULL DEFAULT 1.0"),
+    ("atr_pct", "REAL NOT NULL DEFAULT 0.0"),
+    ("conviction", "INTEGER NOT NULL DEFAULT 0"),
+)
+
+_POS_MIGRATIONS: tuple[tuple[str, str], ...] = (
+    ("side", "TEXT NOT NULL DEFAULT 'long'"),
+    ("peak_price", "REAL NOT NULL DEFAULT 0.0"),
+)
 
 
 def _now() -> str:
@@ -98,20 +127,29 @@ def connect() -> sqlite3.Connection:
 
 def ensure_tables(conn: sqlite3.Connection) -> None:
     conn.executescript(DDL)
+    wl_cols = {r[1] for r in conn.execute("PRAGMA table_info(trading_watchlist)").fetchall()}
+    for col, coldef in _WL_MIGRATIONS:
+        if col not in wl_cols:
+            conn.execute(f"ALTER TABLE trading_watchlist ADD COLUMN {col} {coldef}")
+    pos_cols = {r[1] for r in conn.execute("PRAGMA table_info(trading_sim_positions)").fetchall()}
+    for col, coldef in _POS_MIGRATIONS:
+        if col not in pos_cols:
+            conn.execute(f"ALTER TABLE trading_sim_positions ADD COLUMN {col} {coldef}")
+
     ts = _now()
     today = ts[:10]
     row = conn.execute("SELECT id FROM trading_sim_state WHERE id = 1").fetchone()
     if not row:
         conn.execute(
             """INSERT INTO trading_sim_state (id, cash, starting_equity, day_start_equity, day_date, updated_at)
-               VALUES (1, 25000.0, 25000.0, 25000.0, ?, ?)""",
+               VALUES (1, 100.0, 100.0, 100.0, ?, ?)""",
             (today, ts),
         )
     wl_count = conn.execute("SELECT COUNT(*) FROM trading_watchlist").fetchone()[0]
     if wl_count == 0:
         for sym, label in DEFAULT_WATCHLIST:
             conn.execute(
-                "INSERT OR IGNORE INTO trading_watchlist (symbol, label, active, updated_at) VALUES (?, ?, 1, ?)",
+                "INSERT OR IGNORE INTO trading_watchlist (symbol, label, active, is_mover, updated_at) VALUES (?, ?, 1, 0, ?)",
                 (sym, label, ts),
             )
     conn.commit()
@@ -127,27 +165,41 @@ def list_watchlist(conn: sqlite3.Connection, *, active_only: bool = False) -> li
     sql = "SELECT * FROM trading_watchlist"
     if active_only:
         sql += " WHERE active = 1"
-    sql += " ORDER BY CASE last_signal WHEN 'BUY' THEN 0 WHEN 'SELL' THEN 1 ELSE 2 END, symbol ASC"
+    sql += (
+        " ORDER BY CASE last_signal WHEN 'BUY' THEN 0 WHEN 'SHORT' THEN 1 WHEN 'SELL' THEN 2 ELSE 3 END,"
+        " ABS(conviction) DESC, symbol ASC"
+    )
     return [dict(r) for r in conn.execute(sql).fetchall()]
 
 
-def upsert_watchlist_symbol(conn: sqlite3.Connection, symbol: str, label: str = "") -> str:
+def upsert_watchlist_symbol(conn: sqlite3.Connection, symbol: str, label: str = "", *, is_mover: bool = False) -> str:
     ensure_tables(conn)
     sym = clean_symbol(symbol)
     if not sym:
-        raise ValueError("Valid ticker symbol is required (e.g. SPY, AAPL)")
+        raise ValueError("Valid ticker symbol is required (e.g. SPY, NVDA, SQQQ)")
     ts = _now()
     conn.execute(
-        """INSERT INTO trading_watchlist (symbol, label, active, updated_at)
-           VALUES (?, ?, 1, ?)
+        """INSERT INTO trading_watchlist (symbol, label, active, is_mover, updated_at)
+           VALUES (?, ?, 1, ?, ?)
            ON CONFLICT(symbol) DO UPDATE SET
              label = CASE WHEN excluded.label != '' THEN excluded.label ELSE label END,
              active = 1,
              updated_at = excluded.updated_at""",
-        (sym, str(label or "")[:80], ts),
+        (sym, str(label or "")[:80], 1 if is_mover else 0, ts),
     )
     conn.commit()
     return sym
+
+
+def clear_stale_movers(conn: sqlite3.Connection, keep_symbols: set[str]) -> None:
+    """Keep auto-discovered mover list lean while preserving user-pinned watchlist symbols & open positions."""
+    ensure_tables(conn)
+    rows = conn.execute("SELECT symbol FROM trading_watchlist WHERE is_mover = 1").fetchall()
+    for r in rows:
+        sym = r["symbol"]
+        if sym not in keep_symbols:
+            conn.execute("DELETE FROM trading_watchlist WHERE symbol = ? AND is_mover = 1", (sym,))
+    conn.commit()
 
 
 def remove_watchlist_symbol(conn: sqlite3.Connection, symbol: str) -> None:
@@ -169,32 +221,77 @@ def update_watchlist_quote(
     rsi14: float,
     signal: str,
     reason: str,
+    vwap: float = 0.0,
+    rvol: float = 1.0,
+    atr_pct: float = 0.0,
+    conviction: int = 0,
 ) -> None:
     ensure_tables(conn)
     ts = _now()
     sym = clean_symbol(symbol)
+    px = round(float(last_price), 4)
     conn.execute(
         """UPDATE trading_watchlist
-           SET last_price = ?, change_pct = ?, sma20 = ?, sma50 = ?, rsi14 = ?,
+           SET last_price = ?, change_pct = ?, sma20 = ?, sma50 = ?,
+               vwap = ?, rvol = ?, atr_pct = ?, rsi14 = ?, conviction = ?,
                last_signal = ?, signal_reason = ?, updated_at = ?
            WHERE symbol = ?""",
         (
-            round(float(last_price), 4),
+            px,
             round(float(change_pct), 2),
             round(float(sma20), 4),
             round(float(sma50), 4),
+            round(float(vwap), 4),
+            round(float(rvol), 2),
+            round(float(atr_pct), 2),
             round(float(rsi14), 2),
+            int(conviction),
             str(signal or "HOLD").upper()[:12],
             str(reason or "")[:240],
             ts,
             sym,
         ),
     )
-    # Keep simulator position mark-to-market price fresh too
+    # Keep simulator position mark-to-market price & favorable peak fresh
+    pos = conn.execute("SELECT side, peak_price FROM trading_sim_positions WHERE symbol = ?", (sym,)).fetchone()
+    if pos:
+        side = str(pos["side"] or "long")
+        prev_pk = float(pos["peak_price"] or px)
+        new_pk = max(prev_pk, px) if side == "long" else min(prev_pk, px) if prev_pk > 0 else px
+        conn.execute(
+            "UPDATE trading_sim_positions SET last_price = ?, peak_price = ?, updated_at = ? WHERE symbol = ?",
+            (px, new_pk, ts, sym),
+        )
+    conn.commit()
+
+
+def update_position_peak(conn: sqlite3.Connection, symbol: str, side: str, current_price: float) -> float:
+    """Track highest price (for longs) or lowest price (for shorts) for trailing-stop protection."""
+    ensure_tables(conn)
+    sym = clean_symbol(symbol)
+    s = "short" if str(side).lower() == "short" else "long"
+    px = float(current_price)
+    if px <= 0:
+        return 0.0
+    row = conn.execute("SELECT side, peak_price FROM trading_position_peaks WHERE symbol = ?", (sym,)).fetchone()
+    if not row or str(row["side"]) != s or float(row["peak_price"] or 0.0) <= 0:
+        peak = px
+    else:
+        prev = float(row["peak_price"])
+        peak = max(prev, px) if s == "long" else min(prev, px)
     conn.execute(
-        "UPDATE trading_sim_positions SET last_price = ?, updated_at = ? WHERE symbol = ?",
-        (round(float(last_price), 4), ts, sym),
+        """INSERT INTO trading_position_peaks (symbol, side, peak_price, updated_at)
+           VALUES (?, ?, ?, ?)
+           ON CONFLICT(symbol) DO UPDATE SET side = excluded.side, peak_price = excluded.peak_price, updated_at = excluded.updated_at""",
+        (sym, s, round(peak, 4), _now()),
     )
+    conn.commit()
+    return round(peak, 4)
+
+
+def clear_position_peak(conn: sqlite3.Connection, symbol: str) -> None:
+    ensure_tables(conn)
+    conn.execute("DELETE FROM trading_position_peaks WHERE symbol = ?", (clean_symbol(symbol),))
     conn.commit()
 
 
@@ -237,10 +334,7 @@ def record_order(
 
 def list_orders(conn: sqlite3.Connection, *, limit: int = 40) -> list[dict[str, Any]]:
     ensure_tables(conn)
-    rows = conn.execute(
-        "SELECT * FROM trading_orders ORDER BY id DESC LIMIT ?",
-        (max(1, int(limit)),),
-    ).fetchall()
+    rows = conn.execute("SELECT * FROM trading_orders ORDER BY id DESC LIMIT ?", (max(1, int(limit)),)).fetchall()
     return [dict(r) for r in rows]
 
 
@@ -292,7 +386,7 @@ def recent_runs(conn: sqlite3.Connection, *, limit: int = 12) -> list[dict[str, 
     return [dict(r) for r in rows]
 
 
-# --- Local Cash-Only Paper Simulator Helpers ---
+# --- Two-Way (LONG & SHORT) Local Simulator Helpers ---
 
 def sim_list_positions(conn: sqlite3.Connection) -> list[dict[str, Any]]:
     ensure_tables(conn)
@@ -300,18 +394,25 @@ def sim_list_positions(conn: sqlite3.Connection) -> list[dict[str, Any]]:
     out: list[dict[str, Any]] = []
     for r in rows:
         d = dict(r)
+        side = str(d.get("side") or "long").lower()
         qty = float(d["qty"])
         entry = float(d["avg_entry_price"])
         cur = float(d["last_price"] or entry)
-        mv = qty * cur
         cost = qty * entry
-        pnl = mv - cost
+        if side == "short":
+            pnl = (entry - cur) * qty
+            mv = max(0.0, cost + pnl)  # collateral + unrealized P&L
+        else:
+            mv = qty * cur
+            pnl = mv - cost
         pnl_pct = (pnl / cost * 100.0) if cost > 0 else 0.0
         out.append({
             "symbol": d["symbol"],
+            "side": side,
             "qty": round(qty, 6),
             "avg_entry_price": round(entry, 4),
             "current_price": round(cur, 4),
+            "peak_price": round(float(d.get("peak_price") or cur), 4),
             "market_value": round(mv, 2),
             "unrealized_pl": round(pnl, 2),
             "unrealized_plpc": round(pnl_pct, 2),
@@ -337,34 +438,42 @@ def sim_get_account(conn: sqlite3.Connection) -> dict[str, Any]:
         conn.commit()
     day_pl = round(equity - day_start, 2)
     day_pl_pct = round((day_pl / day_start * 100.0), 2) if day_start > 0 else 0.0
-    total_pl = round(equity - float(st["starting_equity"] or 25000.0), 2)
+    starting = float(st["starting_equity"] or 100.0)
+    total_pl = round(equity - starting, 2)
+    total_pl_pct = round((total_pl / starting * 100.0), 2) if starting > 0 else 0.0
     return {
         "mode": "sim",
         "connected": True,
-        "account_label": "Built-In Cash Simulator ($25k Paper)",
+        "account_label": f"Built-In 2-Way Simulator (Start ${starting:,.2f})",
         "cash": round(cash, 2),
         "buying_power": round(cash, 2),
         "equity": equity,
+        "starting_equity": round(starting, 2),
         "last_equity": round(day_start, 2),
         "day_pl": day_pl,
         "day_pl_pct": day_pl_pct,
         "total_pl": total_pl,
+        "total_pl_pct": total_pl_pct,
         "positions_count": len(positions),
     }
 
 
-def sim_buy(conn: sqlite3.Connection, symbol: str, notional_usd: float, price: float) -> dict[str, Any]:
+def sim_open_position(conn: sqlite3.Connection, symbol: str, notional_usd: float, price: float, *, side: str = "long") -> dict[str, Any]:
     ensure_tables(conn)
     sym = clean_symbol(symbol)
+    s = "short" if str(side).lower() == "short" else "long"
     if price <= 0 or notional_usd <= 0:
         raise ValueError("Price and order dollar amount must be positive")
     st = conn.execute("SELECT cash FROM trading_sim_state WHERE id = 1").fetchone()
     cash = float(st["cash"])
-    if notional_usd > cash:
+    if notional_usd > cash + 1e-6:
         raise ValueError(f"Insufficient simulator cash (${cash:,.2f} available)")
+    notional_usd = min(notional_usd, cash)
     qty = notional_usd / price
     ts = _now()
-    existing = conn.execute("SELECT qty, avg_entry_price FROM trading_sim_positions WHERE symbol = ?", (sym,)).fetchone()
+    existing = conn.execute("SELECT side, qty, avg_entry_price FROM trading_sim_positions WHERE symbol = ?", (sym,)).fetchone()
+    if existing and float(existing["qty"]) > 0 and str(existing["side"] or "long") != s:
+        raise ValueError(f"Close existing {existing['side'].upper()} position in {sym} before opening {s.upper()}")
     if existing and float(existing["qty"]) > 0:
         old_qty = float(existing["qty"])
         old_entry = float(existing["avg_entry_price"])
@@ -376,37 +485,67 @@ def sim_buy(conn: sqlite3.Connection, symbol: str, notional_usd: float, price: f
         )
     else:
         conn.execute(
-            """INSERT OR REPLACE INTO trading_sim_positions (symbol, qty, avg_entry_price, last_price, opened_at, updated_at)
-               VALUES (?, ?, ?, ?, ?, ?)""",
-            (sym, qty, price, price, ts, ts),
+            """INSERT OR REPLACE INTO trading_sim_positions
+               (symbol, side, qty, avg_entry_price, last_price, peak_price, opened_at, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+            (sym, s, qty, price, price, price, ts, ts),
         )
-    conn.execute("UPDATE trading_sim_state SET cash = ?, updated_at = ? WHERE id = 1", (cash - notional_usd, ts))
+    conn.execute("UPDATE trading_sim_state SET cash = ?, updated_at = ? WHERE id = 1", (max(0.0, cash - notional_usd), ts))
     conn.commit()
-    return {"symbol": sym, "qty": round(qty, 6), "fill_price": round(price, 4), "notional_usd": round(notional_usd, 2)}
+    return {"symbol": sym, "side": s, "qty": round(qty, 6), "fill_price": round(price, 4), "notional_usd": round(notional_usd, 2)}
+
+
+def sim_buy(conn: sqlite3.Connection, symbol: str, notional_usd: float, price: float) -> dict[str, Any]:
+    return sim_open_position(conn, symbol, notional_usd, price, side="long")
+
+
+def sim_short(conn: sqlite3.Connection, symbol: str, notional_usd: float, price: float) -> dict[str, Any]:
+    return sim_open_position(conn, symbol, notional_usd, price, side="short")
+
+
+def sim_close_position(conn: sqlite3.Connection, symbol: str, price: float) -> dict[str, Any]:
+    ensure_tables(conn)
+    sym = clean_symbol(symbol)
+    pos = conn.execute("SELECT side, qty, avg_entry_price, last_price FROM trading_sim_positions WHERE symbol = ?", (sym,)).fetchone()
+    if not pos or float(pos["qty"]) <= 0:
+        raise ValueError(f"No open simulator position in {sym}")
+    side = str(pos["side"] or "long").lower()
+    qty = float(pos["qty"])
+    entry = float(pos["avg_entry_price"])
+    fill = price if price > 0 else float(pos["last_price"] or entry)
+    if side == "short":
+        pnl = (entry - fill) * qty
+        returned_cash = max(0.0, (qty * entry) + pnl)
+    else:
+        pnl = (fill - entry) * qty
+        returned_cash = qty * fill
+    ts = _now()
+    st = conn.execute("SELECT cash FROM trading_sim_state WHERE id = 1").fetchone()
+    conn.execute("UPDATE trading_sim_state SET cash = ?, updated_at = ? WHERE id = 1", (float(st["cash"]) + returned_cash, ts))
+    conn.execute("DELETE FROM trading_sim_positions WHERE symbol = ?", (sym,))
+    conn.execute("DELETE FROM trading_position_peaks WHERE symbol = ?", (sym,))
+    conn.commit()
+    return {
+        "symbol": sym,
+        "closed_side": side,
+        "qty": round(qty, 6),
+        "fill_price": round(fill, 4),
+        "notional_usd": round(returned_cash, 2),
+        "realized_pl": round(pnl, 2),
+    }
 
 
 def sim_sell_all(conn: sqlite3.Connection, symbol: str, price: float) -> dict[str, Any]:
-    ensure_tables(conn)
-    sym = clean_symbol(symbol)
-    pos = conn.execute("SELECT qty, avg_entry_price, last_price FROM trading_sim_positions WHERE symbol = ?", (sym,)).fetchone()
-    if not pos or float(pos["qty"]) <= 0:
-        raise ValueError(f"No open simulator position in {sym}")
-    qty = float(pos["qty"])
-    fill = price if price > 0 else float(pos["last_price"] or pos["avg_entry_price"])
-    proceeds = qty * fill
-    ts = _now()
-    st = conn.execute("SELECT cash FROM trading_sim_state WHERE id = 1").fetchone()
-    conn.execute("UPDATE trading_sim_state SET cash = ?, updated_at = ? WHERE id = 1", (float(st["cash"]) + proceeds, ts))
-    conn.execute("DELETE FROM trading_sim_positions WHERE symbol = ?", (sym,))
-    conn.commit()
-    return {"symbol": sym, "qty": round(qty, 6), "fill_price": round(fill, 4), "notional_usd": round(proceeds, 2)}
+    return sim_close_position(conn, symbol, price)
 
 
-def sim_reset(conn: sqlite3.Connection, starting_cash: float = 25000.0) -> None:
+def sim_reset(conn: sqlite3.Connection, starting_cash: float = 100.0) -> None:
+    """Reset local simulator to any starting bankroll (down to $1.00 for the $1 -> $100 challenge!)."""
     ensure_tables(conn)
     ts = _now()
-    amt = max(1000.0, float(starting_cash))
+    amt = max(1.0, float(starting_cash))
     conn.execute("DELETE FROM trading_sim_positions")
+    conn.execute("DELETE FROM trading_position_peaks")
     conn.execute(
         "UPDATE trading_sim_state SET cash = ?, starting_equity = ?, day_start_equity = ?, day_date = ?, updated_at = ? WHERE id = 1",
         (amt, amt, amt, ts[:10], ts),

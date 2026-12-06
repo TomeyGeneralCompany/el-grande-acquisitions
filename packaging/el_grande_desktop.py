@@ -26,7 +26,7 @@ import threading
 import time
 import webbrowser
 
-APP_VERSION = "0.22.0"
+APP_VERSION = "0.23.0"
 DESK_URL = "http://127.0.0.1:8765"
 
 
@@ -230,6 +230,11 @@ def _serve_outreach(log: logging.Logger) -> None:
     except Exception:
         log.exception("Initial prospect seeding skipped")
     from webui import app as outreach_app
+    try:
+        from trading import engine as _trading_engine
+        _trading_engine.start_fast_trader_thread()
+    except Exception:
+        log.exception("Fast trading loop startup skipped")
     outreach_app.app.run(host="127.0.0.1", port=5050, debug=False, use_reloader=False, threaded=True)
 
 

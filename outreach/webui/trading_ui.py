@@ -1,7 +1,10 @@
 """El Grande Stock Trader web workspace (/trading) & JSON APIs.
 
 Built for Tomey General Company LLC — matches El Grande's pure black (#000000),
-teal (#00beb6 / #00c4bf), and red (#c9031e) palette with hard risk guardrails.
+teal (#00beb6 / #00c4bf), and red (#c9031e) palette.
+Supports both aggressive 2-way short-term intraday scalping (LONG & SHORT,
+market-wide movers, leveraged/inverse ETFs, $1 -> $100 % compounding, trailing
+stops, fast 60s polling) AND long-term daily strategies.
 """
 
 from __future__ import annotations
@@ -10,11 +13,10 @@ import html
 import os
 import subprocess
 import sys
+from pathlib import Path
 from typing import Any
 
 from flask import Blueprint, Response, jsonify, request
-
-from pathlib import Path
 
 from trading import broker, engine, store as trading_store
 from webui.theme import EL_GRANDE_CSS, shell_close, shell_open
@@ -27,6 +29,11 @@ _TRADING_KEYS = (
     "TRADING_AUTOPILOT_ENABLED",
     "TRADING_MODE",
     "TRADING_STRATEGY",
+    "TRADING_ALLOW_SHORT",
+    "TRADING_DISCOVER_MOVERS",
+    "TRADING_INCLUDE_LEVERAGED",
+    "TRADING_SIZING_MODE",
+    "TRADING_POSITION_SIZE_PCT",
     "TRADING_MAX_ORDER_USD",
     "TRADING_MAX_POSITIONS",
     "TRADING_MAX_DAILY_ORDERS",
@@ -34,9 +41,22 @@ _TRADING_KEYS = (
     "TRADING_DAILY_LOSS_LIMIT_PCT",
     "TRADING_STOP_LOSS_PCT",
     "TRADING_TAKE_PROFIT_PCT",
+    "TRADING_TRAILING_STOP_PCT",
+    "TRADING_FLATTEN_EOD",
+    "TRADING_PDT_GUARD",
+    "TRADING_POLL_SECONDS",
     "ALPACA_API_KEY",
     "ALPACA_API_SECRET",
 )
+
+_STRATEGY_LABELS = {
+    "intraday_scalp_both": "2-Way Intraday Scalp (VWAP + EMA 9/21 + MACD + RVOL)",
+    "orb_breakout": "Opening Range Breakout (ORB 15m + RVOL + VWAP)",
+    "vwap_reversion": "VWAP Stretch Snapback (±1.8σ + RSI 7)",
+    "momentum_sma": "Long-Term Trend Momentum (SMA 20/50 + RSI 14)",
+    "mean_reversion_rsi": "Long-Term Oversold Bounce (RSI <= 36)",
+    "dividend_dca": "Long-Term Cash-Sweep DCA",
+}
 
 
 def _import_office_settings():
@@ -64,13 +84,6 @@ def _save_desk_settings(updates: dict[str, str]) -> None:
         pass
     for k, v in updates.items():
         os.environ[k] = v
-
-
-def _cfg(key: str, default: str = "") -> str:
-    val = os.environ.get(key)
-    if val is not None and str(val).strip() != "":
-        return str(val).strip()
-    return str(_load_saved_settings().get(key) or default).strip()
 
 
 def _sync_trading_env() -> None:
@@ -111,13 +124,43 @@ def _safe_int(raw: Any, default: int, lo: int, hi: int) -> str:
     return str(max(lo, min(hi, v)))
 
 
+def _safe_bool_str(raw: Any, default: bool) -> str:
+    if raw is None or str(raw).strip() == "":
+        return "1" if default else "0"
+    return "1" if str(raw).strip().lower() in ("1", "true", "yes", "on") else "0"
+
+
 def _sig_badge(sig: str) -> str:
     s = str(sig or "HOLD").upper()
     if s == "BUY":
-        return '<span style="padding:3px 9px;border-radius:6px;background:#0c7c59;color:#fff;font-weight:900;font-size:11px">BUY</span>'
+        return '<span style="padding:3px 9px;border-radius:6px;background:#0c7c59;color:#fff;font-weight:900;font-size:11px">BUY LONG</span>'
+    if s == "SHORT":
+        return '<span style="padding:3px 9px;border-radius:6px;background:#c9031e;color:#fff;font-weight:900;font-size:11px">SHORT</span>'
     if s == "SELL":
-        return '<span style="padding:3px 9px;border-radius:6px;background:#c9031e;color:#fff;font-weight:900;font-size:11px">SELL</span>'
+        return '<span style="padding:3px 9px;border-radius:6px;background:#b45309;color:#fff;font-weight:900;font-size:11px">EXIT</span>'
     return '<span style="padding:3px 9px;border-radius:6px;background:#1f2937;color:#fff;font-weight:800;font-size:11px">HOLD</span>'
+
+
+def _side_badge(side: str) -> str:
+    s = str(side or "long").lower()
+    if s == "short":
+        return '<span style="padding:2px 8px;border-radius:4px;background:#c9031e;color:#fff;font-weight:900;font-size:11px">SHORT</span>'
+    return '<span style="padding:2px 8px;border-radius:4px;background:#0c7c59;color:#fff;font-weight:900;font-size:11px">LONG</span>'
+
+
+def _conviction_badge(conv: float) -> str:
+    c = float(conv or 0.0)
+    if c >= 25.0:
+        col = "#7bf5c7"
+    elif c <= -25.0:
+        col = "#ffb3bc"
+    else:
+        col = "#cbd5e1"
+    return f'<span style="color:{col};font-weight:800;font-size:12px">{c:+.0f}</span>'
+
+
+def _fmt_money(v: float) -> str:
+    return f"${float(v):,.2f}"
 
 
 def _render_trading_page() -> str:
@@ -125,16 +168,22 @@ def _render_trading_page() -> str:
     rules = engine.active_rules()
     mode = rules["mode"]
     enabled = rules["enabled"]
+    is_short_term = bool(rules.get("is_short_term"))
+
     conn = trading_store.connect()
     try:
         acct = broker.get_account(conn, mode=mode)
         positions = broker.list_positions(conn, mode=mode) if acct.get("connected") else []
         watchlist = trading_store.list_watchlist(conn)
-        orders = trading_store.list_orders(conn, limit=25)
+        orders = trading_store.list_orders(conn, limit=30)
         runs = trading_store.recent_runs(conn, limit=8)
         orders_today = trading_store.orders_today_count(conn, mode=mode)
     finally:
         conn.close()
+
+    next_order_usd = engine.compute_order_notional(acct, rules)
+    long_cnt = sum(1 for p in positions if str(p.get("side") or "long").lower() != "short")
+    short_cnt = sum(1 for p in positions if str(p.get("side") or "long").lower() == "short")
 
     mkt_open = broker.is_market_open(mode)
     mkt_badge = (
@@ -147,7 +196,13 @@ def _render_trading_page() -> str:
     elif mode == "paper":
         mode_badge = '<span style="padding:4px 10px;border-radius:6px;background:#0369a1;color:#fff;font-weight:900;font-size:12px">ALPACA PAPER</span>'
     else:
-        mode_badge = '<span style="padding:4px 10px;border-radius:6px;background:#007a76;color:#fff;font-weight:900;font-size:12px">BUILT-IN SIMULATOR ($25K PAPER)</span>'
+        mode_badge = '<span style="padding:4px 10px;border-radius:6px;background:#007a76;color:#fff;font-weight:900;font-size:12px">BUILT-IN SIMULATOR</span>'
+
+    horizon_badge = (
+        '<span style="padding:4px 10px;border-radius:6px;background:#111827;border:1px solid #00beb6;color:#00e5dc;font-weight:900;font-size:12px">SHORT-TERM 5M · 2-WAY LONG/SHORT</span>'
+        if is_short_term else
+        '<span style="padding:4px 10px;border-radius:6px;background:#111827;border:1px solid #94a3b8;color:#e2e8f0;font-weight:800;font-size:12px">LONG-TERM DAILY</span>'
+    )
 
     auto_badge = (
         '<span id="tr-badge" style="padding:4px 11px;border-radius:6px;background:#0c7c59;color:#fff;font-weight:900;font-size:12px">TRADING AUTOPILOT ON</span>'
@@ -166,43 +221,79 @@ def _render_trading_page() -> str:
     # Open positions rows
     pos_rows = ""
     for p in positions:
-        pl = float(p["unrealized_pl"])
+        pl = float(p.get("unrealized_pl") or 0.0)
         pl_col = "#7bf5c7" if pl >= 0 else "#ffb3bc"
-        sym_esc = html.escape(p["symbol"])
+        sym_esc = html.escape(str(p["symbol"]))
+        side = str(p.get("side") or "long").lower()
+        close_lbl = "Cover Short" if side == "short" else "Close Long"
         pos_rows += (
             f"<tr>"
             f"<td><strong>{sym_esc}</strong></td>"
-            f"<td>{p['qty']:.4f}</td>"
-            f"<td>${p['avg_entry_price']:,.2f}</td>"
-            f"<td>${p['current_price']:,.2f}</td>"
-            f"<td><strong>${p['market_value']:,.2f}</strong></td>"
-            f"<td style='color:{pl_col};font-weight:800'>${pl:+,.2f} ({p['unrealized_plpc']:+.2f}%)</td>"
-            f"<td><button type='button' onclick=\"placeOrder('{sym_esc}','sell')\" style='padding:5px 10px;font-size:12px;background:#c9031e'>Close</button></td>"
+            f"<td>{_side_badge(side)}</td>"
+            f"<td>{float(p['qty']):.4f}</td>"
+            f"<td>${float(p['avg_entry_price']):,.2f}</td>"
+            f"<td>${float(p['current_price']):,.2f}</td>"
+            f"<td><strong>${float(p['market_value']):,.2f}</strong></td>"
+            f"<td style='color:{pl_col};font-weight:800'>${pl:+,.2f} ({float(p['unrealized_plpc']):+.2f}%)</td>"
+            f"<td><button type='button' onclick=\"placeOrder('{sym_esc}','sell')\" style='padding:5px 10px;font-size:12px;background:#c9031e'>{close_lbl}</button></td>"
             f"</tr>"
         )
     if not pos_rows:
-        pos_rows = "<tr><td colspan='7' class='muted'>No open equity/ETF positions yet. Click <strong>Scan Market Now</strong> and test a guarded BUY or turn Autopilot ON.</td></tr>"
+        pos_rows = (
+            "<tr><td colspan='8' class='muted'>No open positions yet. Click "
+            "<strong>Scan Movers &amp; Signals Now</strong> and test a Long/Short entry or turn Autopilot ON.</td></tr>"
+        )
 
-    # Watchlist rows
+    # Watchlist & live movers rows
     wl_rows = ""
+    order_btn_lbl = f"${next_order_usd:.2f}" if next_order_usd < 10.0 else f"${next_order_usd:,.0f}"
     for w in watchlist:
-        sym = html.escape(w["symbol"])
-        px = f"${w['last_price']:,.2f}" if w["last_price"] > 0 else "—"
-        chg_v = float(w["change_pct"] or 0.0)
+        sym = html.escape(str(w["symbol"]))
+        px_val = float(w.get("last_price") or 0.0)
+        px = f"${px_val:,.2f}" if px_val > 0 else "—"
+        chg_v = float(w.get("change_pct") or 0.0)
         chg_col = "#7bf5c7" if chg_v >= 0 else "#ffb3bc"
-        chg_str = f"{chg_v:+.2f}%" if w["last_price"] > 0 else "—"
-        s20 = f"${w['sma20']:,.2f}" if w["sma20"] > 0 else "—"
-        s50 = f"${w['sma50']:,.2f}" if w["sma50"] > 0 else "—"
-        r14 = f"{w['rsi14']:.1f}" if w["last_price"] > 0 else "—"
+        chg_str = f"{chg_v:+.2f}%" if px_val > 0 else "—"
+
+        vwap_val = float(w.get("vwap") or 0.0)
+        rvol_val = float(w.get("rvol") or 0.0)
+        atr_val = float(w.get("atr_pct") or 0.0)
+        conv_val = float(w.get("conviction") or 0.0)
+        s20_val = float(w.get("sma20") or 0.0)
+        s50_val = float(w.get("sma50") or 0.0)
+        rsi_val = float(w.get("rsi14") or 0.0)
+
+        if is_short_term and (vwap_val > 0 or rvol_val > 0):
+            tech_col = (
+                f"VWAP ${vwap_val:,.2f}<div style='font-size:11px;opacity:.85'>RVOL {rvol_val:.2f}x</div>"
+                if vwap_val > 0 else f"RVOL {rvol_val:.2f}x"
+            )
+            vol_col = f"RSI {rsi_val:.1f}<div style='font-size:11px;opacity:.85'>ATR {atr_val:.2f}%</div>" if px_val > 0 else "—"
+        else:
+            s20 = f"${s20_val:,.2f}" if s20_val > 0 else "—"
+            s50 = f"${s50_val:,.2f}" if s50_val > 0 else "—"
+            tech_col = f"{s20} / {s50}"
+            vol_col = f"RSI {rsi_val:.1f}" if px_val > 0 else "—"
+
+        mover_tag = (
+            ' <span style="padding:1px 5px;border-radius:4px;background:#007a76;color:#fff;font-size:10px;font-weight:800">MOVER</span>'
+            if w.get("is_mover") else ""
+        )
+        short_btn = (
+            f"<button type='button' onclick=\"placeOrder('{sym}','short')\" style='padding:5px 9px;font-size:12px;background:#c9031e'>Short {order_btn_lbl}</button>"
+            if rules.get("allow_short") else ""
+        )
         wl_rows += (
             f"<tr>"
-            f"<td><strong>{sym}</strong><div style='font-size:11px;opacity:.85'>{html.escape(w['label'] or '')}</div></td>"
+            f"<td><strong>{sym}</strong>{mover_tag}<div style='font-size:11px;opacity:.85'>{html.escape(str(w.get('label') or ''))}</div></td>"
             f"<td><strong>{px}</strong><div style='font-size:11px;color:{chg_col};font-weight:700'>{chg_str}</div></td>"
-            f"<td>{s20} / {s50}</td>"
-            f"<td>{r14}</td>"
-            f"<td>{_sig_badge(w['last_signal'])}<div style='font-size:11px;opacity:.9;margin-top:3px'>{html.escape(w['signal_reason'] or 'Click Scan Market Now')}</div></td>"
+            f"<td>{tech_col}</td>"
+            f"<td>{vol_col}</td>"
+            f"<td><div style='display:flex;align-items:center;gap:6px;flex-wrap:wrap'>{_sig_badge(w.get('last_signal') or 'HOLD')}{_conviction_badge(conv_val)}</div>"
+            f"<div style='font-size:11px;opacity:.9;margin-top:3px'>{html.escape(str(w.get('signal_reason') or 'Click Scan Movers & Signals Now'))}</div></td>"
             f"<td><div style='display:flex;gap:5px;flex-wrap:wrap'>"
-            f"<button type='button' onclick=\"placeOrder('{sym}','buy')\" style='padding:5px 9px;font-size:12px;background:#0c7c59'>Buy ${int(rules['max_order_usd'])}</button>"
+            f"<button type='button' onclick=\"placeOrder('{sym}','buy')\" style='padding:5px 9px;font-size:12px;background:#0c7c59'>Long {order_btn_lbl}</button>"
+            f"{short_btn}"
             f"<button type='button' onclick=\"removeTicker('{sym}')\" style='padding:5px 8px;font-size:12px;background:#374151'>✕</button>"
             f"</div></td>"
             f"</tr>"
@@ -211,19 +302,25 @@ def _render_trading_page() -> str:
     # Order audit rows
     ord_rows = ""
     for o in orders:
-        side_col = "#0c7c59" if o["side"] == "buy" else "#c9031e"
+        o_side = str(o.get("side") or "").lower()
+        if o_side in ("buy", "long"):
+            side_col = "#0c7c59"
+        elif o_side == "short":
+            side_col = "#c9031e"
+        else:
+            side_col = "#b45309"
         ord_rows += (
             f"<tr>"
             f"<td style='font-size:12px'>{html.escape(str(o['created_at'])[5:16])}</td>"
-            f"<td><span style='padding:2px 7px;border-radius:4px;background:{side_col};color:#fff;font-size:11px;font-weight:800'>{html.escape(o['side'].upper())}</span></td>"
-            f"<td><strong>{html.escape(o['symbol'])}</strong></td>"
+            f"<td><span style='padding:2px 7px;border-radius:4px;background:{side_col};color:#fff;font-size:11px;font-weight:800'>{html.escape(o_side.upper())}</span></td>"
+            f"<td><strong>{html.escape(str(o['symbol']))}</strong></td>"
             f"<td>${float(o['notional_usd']):,.2f} <span style='font-size:11px;opacity:.8'>@ ${float(o['fill_price']):,.2f}</span></td>"
-            f"<td style='font-size:12px'>{html.escape(o['mode'].upper())} · {html.escape(o['status'])}</td>"
-            f"<td style='font-size:12px'>{html.escape(o['reason'] or '')}</td>"
+            f"<td style='font-size:12px'>{html.escape(str(o['mode']).upper())} · {html.escape(str(o['status']))}</td>"
+            f"<td style='font-size:12px'>{html.escape(str(o.get('reason') or ''))}</td>"
             f"</tr>"
         )
     if not ord_rows:
-        ord_rows = "<tr><td colspan='6' class='muted'>No orders recorded yet. Every trade and guardrail block is logged here automatically.</td></tr>"
+        ord_rows = "<tr><td colspan='6' class='muted'>No orders recorded yet. Every entry, exit, trailing stop, and guardrail block is logged here automatically.</td></tr>"
 
     # Recent runs
     run_rows = ""
@@ -231,72 +328,106 @@ def _render_trading_page() -> str:
         run_rows += (
             f"<tr>"
             f"<td style='font-size:12px'>{html.escape(str(r['started_at'])[5:16])}</td>"
-            f"<td>{html.escape(r['kind'])} ({html.escape(r['mode'])})</td>"
+            f"<td>{html.escape(str(r['kind']))} ({html.escape(str(r['mode']))})</td>"
             f"<td>{r['scanned_count']} scanned · {r['orders_count']} orders · {r['blocked_count']} guarded</td>"
-            f"<td style='font-size:12px'>{html.escape(r['outcome'])}: {html.escape(r['detail'] or '')}</td>"
+            f"<td style='font-size:12px'><strong>{html.escape(str(r.get('outcome') or 'ok'))}</strong> · {html.escape(str(r.get('detail') or ''))}</td>"
             f"</tr>"
         )
     if not run_rows:
-        run_rows = "<tr><td colspan='4' class='muted'>No trading scans run yet.</td></tr>"
+        run_rows = "<tr><td colspan='4' class='muted'>No automated runs recorded yet.</td></tr>"
 
     def _sel(cond: bool) -> str:
         return " selected" if cond else ""
 
-    has_alpaca = broker.alpaca_configured()
-    alpaca_hint = "Configured (leave blank to keep existing keys)" if has_alpaca else "Optional — leave blank for Built-In Simulator"
-    sim_reset_btn = (
-        '<button type="button" onclick="resetSim()" style="background:#374151">Reset $25k Simulator</button>'
-        if mode == "sim" else ""
-    )
+    alpaca_hint = "Configured (leave blank to keep)" if (
+        os.environ.get("ALPACA_API_KEY") or _load_saved_settings().get("ALPACA_API_KEY")
+    ) else "Paste from app.alpaca.markets"
 
     day_pl = float(acct.get("day_pl") or 0.0)
     day_pl_col = "#7bf5c7" if day_pl >= 0 else "#ffb3bc"
+    equity_val = float(acct.get("equity") or 0.0)
+    cash_val = float(acct.get("cash") or 0.0)
+    bp_val = float(acct.get("buying_power") or cash_val)
+
+    sim_presets_html = ""
+    if mode == "sim":
+        sim_presets_html = (
+            '<div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;margin-top:8px">'
+            '<span class="muted" style="font-size:12px;margin-right:4px">Simulator Bankroll Presets:</span>'
+            '<button type="button" onclick="resetSim(1)" style="padding:6px 10px;font-size:12px;background:#c9031e">$1 Challenge</button>'
+            '<button type="button" onclick="resetSim(100)" style="padding:6px 10px;font-size:12px;background:#007a76">$100</button>'
+            '<button type="button" onclick="resetSim(1000)" style="padding:6px 10px;font-size:12px;background:#374151">$1,000</button>'
+            '<button type="button" onclick="resetSim(25000)" style="padding:6px 10px;font-size:12px;background:#374151">$25,000</button>'
+            '</div>'
+        )
+
+    sizing_summary = (
+        f"{rules['position_size_pct']:.0f}% equity compounding (cap ${rules['max_order_usd']:,.0f}, next ~{_fmt_money(next_order_usd)})"
+        if rules["sizing_mode"] == "pct_equity" else
+        f"Fixed ${rules['max_order_usd']:,.2f}/trade"
+    )
+    trail_txt = f"Trailing -{rules['trailing_stop_pct']:.1f}%" if rules["trailing_stop_pct"] > 0 else "Trailing Off"
+    strat_label = _STRATEGY_LABELS.get(rules["strategy"], rules["strategy"])
+    tech_hdr = "VWAP / RVOL" if is_short_term else "SMA 20 / 50"
+    vol_hdr = "RSI / ATR%" if is_short_term else "RSI 14"
+
+    extra_css = """
+    <style>
+      .tr-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:12px}
+      .tr-kpi{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:10px;margin-top:12px}
+      .tr-box{background:#000;border:2px solid #00beb6;border-radius:10px;padding:12px;color:#fff}
+      .tr-box strong{display:block;font-size:21px;margin-top:4px;color:#fff}
+      .tr-table{width:100%;border-collapse:collapse;margin-top:8px}
+      .tr-table th,.tr-table td{padding:8px 10px;border-bottom:1px solid rgba(255,255,255,.15);text-align:left;vertical-align:top}
+      .tr-table th{color:#00e5dc;font-size:12px;text-transform:uppercase;letter-spacing:.04em}
+      .tr-grid label{display:flex;flex-direction:column;gap:4px;font-size:13px;font-weight:700}
+      .tr-grid input,.tr-grid select{padding:8px;border-radius:6px;border:1px solid #00beb6;background:#091114;color:#fff}
+    </style>
+    """
 
     return (
-        "<!doctype html><html lang='en'><head><meta charset='utf-8'>"
+        "<!doctype html><html><head><meta charset='utf-8'>"
         "<meta name='viewport' content='width=device-width,initial-scale=1'>"
-        "<title>El Grande — Stock Trader &amp; Holding Treasury</title>"
-        f"<style>{EL_GRANDE_CSS}"
-        ".tr-kpi{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:10px;margin:14px 0}"
-        ".tr-box{background:rgba(0,0,0,.42);border:1px solid rgba(255,255,255,.38);border-radius:10px;padding:12px}"
-        ".tr-box strong{display:block;font-size:21px;color:#fff;margin-top:4px}"
-        ".tr-table{width:100%;border-collapse:collapse;margin-top:8px}"
-        ".tr-table th,.tr-table td{padding:9px 8px;border-bottom:1px solid rgba(255,255,255,.28);text-align:left;font-size:13px;vertical-align:top}"
-        ".tr-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:10px}"
-        "</style></head><body>"
+        "<title>El Grande — Stock Trader</title>"
+        + EL_GRANDE_CSS + extra_css + "</head><body>"
         + shell_open(
-            "trading",
-            "Stock Trader — Guarded Equities & ETF Engine",
-            f"Long-only cash-backed stock &amp; ETF automation for Tomey General Company LLC · {mode_badge} · {mkt_badge} · {auto_badge}",
+            active="trading",
+            title="Stock Trader — Short-Term 2-Way Scalper & Long-Term Engine",
+            subtitle="Automated 5-min intraday LONG & SHORT momentum/breakout/VWAP trading across live market movers, ADRs, and leveraged/inverse ETFs — plus long-term daily strategies.",
         )
-        + err_banner
         + f"""
+{err_banner}
 <div class="card">
-  <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
-    <button type="button" onclick="toggleTrading(true)" style="background:#0c7c59">Start Trading Autopilot</button>
+  <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px">
+    <h2 style="margin:0">Autonomous Trading Control Deck</h2>
+    <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+      {mkt_badge} {mode_badge} {horizon_badge} {auto_badge}
+    </div>
+  </div>
+  <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:12px">
+    <button type="button" onclick="toggleTrading(true)" style="background:#0c7c59">Turn Trading Autopilot ON</button>
     <button type="button" onclick="toggleTrading(false)" style="background:#c9031e">KILL SWITCH — Pause Trading</button>
-    <button type="button" onclick="runTrAction('/api/trading/scan','Scanning live quotes &amp; computing SMA/RSI signals…')">Scan Market Now</button>
-    <button type="button" onclick="runTrAction('/api/trading/tick','Running one guarded strategy cycle…')" style="background:#007a76">Run Guarded Cycle Now</button>
-    {sim_reset_btn}
+    <button type="button" onclick="runTrAction('/api/trading/scan','Scanning live market movers, ADRs & 5-min intraday signals…')" style="background:#1f2937">Scan Movers &amp; Signals Now</button>
+    <button type="button" onclick="runTrAction('/api/trading/tick','Running one 2-way strategy execution cycle…')" style="background:#007a76">Run Strategy Cycle Now</button>
   </div>
+  {sim_presets_html}
   <div id="tr-status" class="status-bar" style="margin-top:10px">
-    Account: {html.escape(str(acct.get('account_label') or mode.upper()))} · Strategy: <strong>{html.escape(rules['strategy'])}</strong> · Hard Caps: Max ${rules['max_order_usd']:,.0f}/trade, Reserve Floor ${rules['min_cash_reserve_usd']:,.0f}, Stop-Loss -{rules['stop_loss_pct']:.1f}%, Daily Breaker -{rules['daily_loss_limit_pct']:.1f}%.
+    Account: {html.escape(str(acct.get('account_label') or mode.upper()))} · Strategy: <strong>{html.escape(strat_label)}</strong> · Sizing: {html.escape(sizing_summary)} · Stops: SL -{rules['stop_loss_pct']:.1f}% / TP +{rules['take_profit_pct']:.1f}% / {html.escape(trail_txt)} · Poll: {rules['poll_seconds']}s · Daily Breaker: -{rules['daily_loss_limit_pct']:.1f}%.
   </div>
-
   <div class="tr-kpi">
-    <div class="tr-box"><span style="font-size:12px;opacity:.85">Portfolio Equity</span><strong>${float(acct.get('equity') or 0):,.2f}</strong></div>
-    <div class="tr-box"><span style="font-size:12px;opacity:.85">Cash (No Margin)</span><strong>${float(acct.get('cash') or 0):,.2f}</strong></div>
+    <div class="tr-box"><span style="font-size:12px;opacity:.85">Portfolio Equity</span><strong>{_fmt_money(equity_val)}</strong></div>
+    <div class="tr-box"><span style="font-size:12px;opacity:.85">Cash / Buying Power</span><strong>{_fmt_money(cash_val)}</strong><span style="font-size:11px;opacity:.8">BP: {_fmt_money(bp_val)}</span></div>
     <div class="tr-box"><span style="font-size:12px;opacity:.85">Day P&amp;L</span><strong style="color:{day_pl_col}">${day_pl:+,.2f} ({float(acct.get('day_pl_pct') or 0):+.2f}%)</strong></div>
-    <div class="tr-box"><span style="font-size:12px;opacity:.85">Open Positions</span><strong>{len(positions)} / {rules['max_positions']}</strong></div>
-    <div class="tr-box"><span style="font-size:12px;opacity:.85">Orders Today</span><strong>{orders_today} / {rules['max_daily_orders']}</strong></div>
+    <div class="tr-box"><span style="font-size:12px;opacity:.85">Open Positions</span><strong>{len(positions)} / {rules['max_positions']}</strong><span style="font-size:11px;opacity:.8">{long_cnt} Long · {short_cnt} Short</span></div>
+    <div class="tr-box"><span style="font-size:12px;opacity:.85">Orders Today</span><strong>{orders_today} / {rules['max_daily_orders']}</strong><span style="font-size:11px;opacity:.8">Next size: {_fmt_money(next_order_usd)}</span></div>
   </div>
 </div>
 
 <div class="card">
-  <h2>Open Positions</h2>
+  <h2>Open Positions (Long &amp; Short)</h2>
   <div style="overflow-x:auto">
     <table class="tr-table">
-      <thead><tr><th>Ticker</th><th>Shares</th><th>Avg Entry</th><th>Last</th><th>Market Value</th><th>Unrealized P&amp;L</th><th>Action</th></tr></thead>
+      <thead><tr><th>Ticker</th><th>Side</th><th>Shares</th><th>Avg Entry</th><th>Last</th><th>Market Value</th><th>Unrealized P&amp;L</th><th>Action</th></tr></thead>
       <tbody>{pos_rows}</tbody>
     </table>
   </div>
@@ -304,45 +435,79 @@ def _render_trading_page() -> str:
 
 <div class="card">
   <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px">
-    <h2 style="margin:0">Watchlist &amp; Live Deterministic Signals</h2>
+    <h2 style="margin:0">Live Market Movers &amp; Watchlist Signals</h2>
     <form onsubmit="addTicker(event)" style="display:flex;gap:6px;flex-wrap:wrap;align-items:center">
-      <input name="symbol" placeholder="Ticker (e.g. VTI)" required style="width:130px;padding:7px">
-      <input name="label" placeholder="Note (optional)" style="width:170px;padding:7px">
+      <input name="symbol" placeholder="Ticker (e.g. NVDA, SQQQ)" required style="width:165px;padding:7px">
+      <input name="label" placeholder="Note (optional)" style="width:155px;padding:7px">
       <button type="submit" style="padding:7px 12px;background:#0c7c59">+ Add Ticker</button>
     </form>
   </div>
   <div style="overflow-x:auto">
     <table class="tr-table">
-      <thead><tr><th>Ticker</th><th>Price / 1D</th><th>SMA 20 / 50</th><th>RSI 14</th><th>Signal &amp; Rule</th><th>Quick Trade</th></tr></thead>
+      <thead><tr><th>Ticker</th><th>Price / 1D</th><th>{tech_hdr}</th><th>{vol_hdr}</th><th>Signal &amp; Conviction (-100..+100)</th><th>Quick Trade</th></tr></thead>
       <tbody>{wl_rows}</tbody>
     </table>
   </div>
 </div>
 
 <div class="card">
-  <h2>Strategy, Brokerage &amp; Hard Risk Guardrails</h2>
-  <p class="muted">Long-only, cash-backed shares only — no margin, no shorting, no options. Every automated and manual buy is verified against these hard limits before submission.</p>
+  <h2>Strategy, Market Screener, Compounding &amp; Risk Controls</h2>
+  <p class="muted">Short-term strategies scan live US &amp; international ADR movers plus 2×/3× leveraged/inverse ETFs on 5-minute intraday bars and trade BOTH Long &amp; Short with automatic trailing stops and % equity compounding. Switch to any Long-Term Daily strategy at any time.</p>
   <form onsubmit="saveTradingSettings(event)">
     <div class="tr-grid">
       <label>Execution Mode
         <select name="mode">
-          <option value="sim"{_sel(mode == 'sim')}>Built-In $25k Simulator (Zero API Key)</option>
+          <option value="sim"{_sel(mode == 'sim')}>Built-In Simulator ($1 Challenge / $100 / $25k — Zero API Key)</option>
           <option value="paper"{_sel(mode == 'paper')}>Alpaca Paper Trading (Free Practice)</option>
           <option value="live"{_sel(mode == 'live')}>Alpaca LIVE Money (Real Brokerage)</option>
         </select>
       </label>
-      <label>Deterministic Strategy
+      <label>Strategy Engine
         <select name="strategy">
-          <option value="momentum_sma"{_sel(rules['strategy'] == 'momentum_sma')}>Trend Momentum (SMA 20/50 + RSI)</option>
-          <option value="mean_reversion_rsi"{_sel(rules['strategy'] == 'mean_reversion_rsi')}>Oversold Bounce (RSI &lt;= 36 in Uptrend)</option>
-          <option value="dividend_dca"{_sel(rules['strategy'] == 'dividend_dca')}>Holding Cash-Sweep DCA (Steady Index/Dividend)</option>
+          <optgroup label="Short-Term Intraday (5-Min · 2-Way LONG &amp; SHORT)">
+            <option value="intraday_scalp_both"{_sel(rules['strategy'] == 'intraday_scalp_both')}>2-Way Intraday Scalp (VWAP + EMA 9/21 + MACD + RVOL)</option>
+            <option value="orb_breakout"{_sel(rules['strategy'] == 'orb_breakout')}>Opening Range Breakout (ORB 15m + RVOL + VWAP)</option>
+            <option value="vwap_reversion"{_sel(rules['strategy'] == 'vwap_reversion')}>VWAP Stretch Snapback (±1.8σ + RSI 7)</option>
+          </optgroup>
+          <optgroup label="Long-Term Strategies (Daily Bars)">
+            <option value="momentum_sma"{_sel(rules['strategy'] == 'momentum_sma')}>Trend Momentum (SMA 20/50 + RSI 14)</option>
+            <option value="mean_reversion_rsi"{_sel(rules['strategy'] == 'mean_reversion_rsi')}>Oversold Bounce (RSI &lt;= 36 in Uptrend)</option>
+            <option value="dividend_dca"{_sel(rules['strategy'] == 'dividend_dca')}>Holding Cash-Sweep DCA (Steady Index/Dividend)</option>
+          </optgroup>
         </select>
       </label>
-      <label>Max Order Size ($ USD)
-        <input name="max_order_usd" value="{rules['max_order_usd']:.0f}">
+      <label>Short Selling (2-Way Trading)
+        <select name="allow_short">
+          <option value="1"{_sel(bool(rules['allow_short']))}>Enabled — Trade Both LONG &amp; SHORT</option>
+          <option value="0"{_sel(not bool(rules['allow_short']))}>Long Only (Disable Shorting)</option>
+        </select>
+      </label>
+      <label>Live Market-Wide Mover Screener
+        <select name="discover_movers">
+          <option value="1"{_sel(bool(rules['discover_movers']))}>Enabled — Auto-Scan Gainers, Losers, Actives &amp; ADRs</option>
+          <option value="0"{_sel(not bool(rules['discover_movers']))}>Watchlist Only (Manual Symbols)</option>
+        </select>
+      </label>
+      <label>2×/3× Leveraged &amp; Inverse ETFs
+        <select name="include_leveraged">
+          <option value="1"{_sel(bool(rules['include_leveraged']))}>Included (TQQQ, SQQQ, SOXL, SOXS, TNA, TZA, GUSH, DRIP…)</option>
+          <option value="0"{_sel(not bool(rules['include_leveraged']))}>Off (Regular Equities/ADRs Only)</option>
+        </select>
+      </label>
+      <label>Position Sizing Mode
+        <select name="sizing_mode">
+          <option value="pct_equity"{_sel(rules['sizing_mode'] == 'pct_equity')}>% of Equity Compounding ($1 → $100)</option>
+          <option value="fixed_usd"{_sel(rules['sizing_mode'] == 'fixed_usd')}>Fixed Dollar Size ($ USD)</option>
+        </select>
+      </label>
+      <label>Position Size (% of Equity)
+        <input name="position_size_pct" value="{rules['position_size_pct']:.1f}">
+      </label>
+      <label>Max Single Order Cap ($ USD)
+        <input name="max_order_usd" value="{rules['max_order_usd']:.2f}">
       </label>
       <label>Protected Cash Reserve Floor ($ USD)
-        <input name="min_cash_reserve_usd" value="{rules['min_cash_reserve_usd']:.0f}">
+        <input name="min_cash_reserve_usd" value="{rules['min_cash_reserve_usd']:.2f}">
       </label>
       <label>Max Open Positions
         <input name="max_positions" value="{rules['max_positions']}">
@@ -350,14 +515,32 @@ def _render_trading_page() -> str:
       <label>Max Daily Orders
         <input name="max_daily_orders" value="{rules['max_daily_orders']}">
       </label>
-      <label>Daily Loss Circuit Breaker (%)
-        <input name="daily_loss_limit_pct" value="{rules['daily_loss_limit_pct']:.1f}">
-      </label>
       <label>Auto Stop-Loss (%)
         <input name="stop_loss_pct" value="{rules['stop_loss_pct']:.1f}">
       </label>
       <label>Auto Take-Profit (%)
         <input name="take_profit_pct" value="{rules['take_profit_pct']:.1f}">
+      </label>
+      <label>Auto Trailing Stop-Loss (% · 0=Off)
+        <input name="trailing_stop_pct" value="{rules['trailing_stop_pct']:.1f}">
+      </label>
+      <label>Daily Loss Circuit Breaker (%)
+        <input name="daily_loss_limit_pct" value="{rules['daily_loss_limit_pct']:.1f}">
+      </label>
+      <label>Intraday Poll Interval (Seconds)
+        <input name="poll_seconds" value="{rules['poll_seconds']}">
+      </label>
+      <label>Flatten Before Market Close (3:50 PM ET)
+        <select name="flatten_eod">
+          <option value="1"{_sel(bool(rules['flatten_eod']))}>Yes — Go Flat Before Close (No Overnight Gap Risk)</option>
+          <option value="0"{_sel(not bool(rules['flatten_eod']))}>No — Allow Holding Positions Overnight</option>
+        </select>
+      </label>
+      <label>PDT 3-Day-Trade Guard (&lt;$25k Margin)
+        <select name="pdt_guard">
+          <option value="0"{_sel(not bool(rules['pdt_guard']))}>Off (Cash Account / Simulator / Unrestricted)</option>
+          <option value="1"{_sel(bool(rules['pdt_guard']))}>On (Pause After 3 Day Trades in 5 Days under $25k)</option>
+        </select>
       </label>
       <label>Alpaca API Key ID
         <input name="alpaca_api_key" type="password" autocomplete="off" placeholder="{html.escape(alpaca_hint)}">
@@ -397,7 +580,7 @@ def _render_trading_page() -> str:
 async function toggleTrading(enable) {{
   const st = document.getElementById('tr-status');
   const badge = document.getElementById('tr-badge');
-  st.textContent = enable ? 'Enabling guarded Stock Trading Autopilot…' : 'Activating KILL SWITCH — pausing Stock Trader…';
+  st.textContent = enable ? 'Enabling Stock Trading Autopilot & fast intraday loop…' : 'Activating KILL SWITCH — pausing Stock Trader…';
   try {{
     const r = await fetch('/api/trading/autopilot', {{
       method: 'POST', headers: {{'Content-Type': 'application/json'}}, body: JSON.stringify({{enabled: !!enable}})
@@ -422,7 +605,7 @@ async function runTrAction(url, label) {{
 }}
 async function placeOrder(symbol, side) {{
   const st = document.getElementById('tr-status');
-  st.textContent = 'Submitting guarded ' + side.toUpperCase() + ' order for ' + symbol + '…';
+  st.textContent = 'Submitting ' + side.toUpperCase() + ' order for ' + symbol + '…';
   try {{
     const r = await fetch('/api/trading/order', {{
       method: 'POST', headers: {{'Content-Type': 'application/json'}}, body: JSON.stringify({{symbol, side}})
@@ -460,8 +643,13 @@ async function saveTradingSettings(ev) {{
     setTimeout(() => location.reload(), 650);
   }} catch (e) {{ msg.textContent = 'Error: ' + e.message; }}
 }}
-async function resetSim() {{
-  const r = await fetch('/api/trading/sim/reset', {{method: 'POST'}});
+async function resetSim(amount) {{
+  const st = document.getElementById('tr-status');
+  const amt = Number(amount) || 100;
+  st.textContent = 'Resetting simulator bankroll to $' + amt.toLocaleString() + '…';
+  const r = await fetch('/api/trading/sim/reset', {{
+    method: 'POST', headers: {{'Content-Type': 'application/json'}}, body: JSON.stringify({{amount: amt}})
+  }});
   if (r.ok) location.reload();
 }}
 </script>
@@ -496,9 +684,11 @@ def trading_toggle_autopilot():
     _save_desk_settings({"TRADING_AUTOPILOT_ENABLED": "1" if want_on else "0"})
     if want_on:
         _ensure_linux_timer_enabled()
+        engine.start_fast_trader_thread()
+    rules = engine.active_rules()
     mode = broker.active_mode().upper()
     msg = (
-        f"Guarded Stock Trading Autopilot ENABLED ({mode} mode — checks every 15 minutes during US market hours)."
+        f"Stock Trading Autopilot ENABLED ({mode} mode · {rules['strategy']} · polling every {rules['poll_seconds']}s during US market hours)."
         if want_on else
         "KILL SWITCH activated — Stock Trading Autopilot is PAUSED."
     )
@@ -513,10 +703,14 @@ def trading_scan_api():
         res = engine.scan_watchlist(conn)
     finally:
         conn.close()
+    movers_note = f" ({res.get('movers_discovered', 0)} live movers discovered)" if res.get("movers_discovered") else ""
     return jsonify({
         "ok": True,
         **res,
-        "message": f"Scanned {res['scanned']} symbol(s): {res['buys']} BUY signal(s), {res['sells']} SELL signal(s).",
+        "message": (
+            f"Scanned {res['scanned']} symbol(s){movers_note}: "
+            f"{res['buys']} BUY LONG, {res.get('shorts', 0)} SHORT, {res['sells']} EXIT."
+        ),
     })
 
 
@@ -529,7 +723,8 @@ def trading_tick_api():
     finally:
         conn.close()
     msg = (
-        f"Cycle complete ({res.get('mode', 'sim').upper()}): {res.get('orders', 0)} order(s) placed, {res.get('blocked', 0)} guarded."
+        f"Cycle complete ({res.get('mode', 'sim').upper()} · {res.get('strategy', '')}): "
+        f"{res.get('orders', 0)} order(s) placed, {res.get('blocked', 0)} guarded."
         if res.get("market_open", True) else
         "US equity market is currently closed — live quotes & signals refreshed, zero orders placed."
     )
@@ -588,20 +783,32 @@ def trading_save_settings_api():
     mode = str(data.get("mode") or "sim").strip().lower()
     if mode not in ("sim", "paper", "live"):
         mode = "sim"
-    strategy = str(data.get("strategy") or "momentum_sma").strip().lower()
-    if strategy not in ("momentum_sma", "mean_reversion_rsi", "dividend_dca"):
-        strategy = "momentum_sma"
+    strategy = str(data.get("strategy") or "intraday_scalp_both").strip().lower()
+    if strategy not in engine.ALL_STRATEGIES:
+        strategy = "intraday_scalp_both"
+    sizing_mode = str(data.get("sizing_mode") or "pct_equity").strip().lower()
+    if sizing_mode not in ("pct_equity", "fixed_usd"):
+        sizing_mode = "pct_equity"
 
     updates = {
         "TRADING_MODE": mode,
         "TRADING_STRATEGY": strategy,
-        "TRADING_MAX_ORDER_USD": _safe_float(data.get("max_order_usd"), 250.0, 10.0, 50000.0),
-        "TRADING_MIN_CASH_RESERVE_USD": _safe_float(data.get("min_cash_reserve_usd"), 500.0, 0.0, 1_000_000.0),
-        "TRADING_MAX_POSITIONS": _safe_int(data.get("max_positions"), 6, 1, 30),
-        "TRADING_MAX_DAILY_ORDERS": _safe_int(data.get("max_daily_orders"), 4, 1, 25),
-        "TRADING_DAILY_LOSS_LIMIT_PCT": _safe_float(data.get("daily_loss_limit_pct"), 2.0, 0.25, 25.0),
-        "TRADING_STOP_LOSS_PCT": _safe_float(data.get("stop_loss_pct"), 5.0, 0.5, 40.0),
-        "TRADING_TAKE_PROFIT_PCT": _safe_float(data.get("take_profit_pct"), 12.0, 1.0, 200.0),
+        "TRADING_ALLOW_SHORT": _safe_bool_str(data.get("allow_short"), True),
+        "TRADING_DISCOVER_MOVERS": _safe_bool_str(data.get("discover_movers"), True),
+        "TRADING_INCLUDE_LEVERAGED": _safe_bool_str(data.get("include_leveraged"), True),
+        "TRADING_SIZING_MODE": sizing_mode,
+        "TRADING_POSITION_SIZE_PCT": _safe_float(data.get("position_size_pct"), 45.0, 1.0, 99.0),
+        "TRADING_MAX_ORDER_USD": _safe_float(data.get("max_order_usd"), 500.0, 1.0, 100000.0),
+        "TRADING_MIN_CASH_RESERVE_USD": _safe_float(data.get("min_cash_reserve_usd"), 0.0, 0.0, 1_000_000.0),
+        "TRADING_MAX_POSITIONS": _safe_int(data.get("max_positions"), 5, 1, 30),
+        "TRADING_MAX_DAILY_ORDERS": _safe_int(data.get("max_daily_orders"), 20, 1, 200),
+        "TRADING_DAILY_LOSS_LIMIT_PCT": _safe_float(data.get("daily_loss_limit_pct"), 8.0, 0.5, 50.0),
+        "TRADING_STOP_LOSS_PCT": _safe_float(data.get("stop_loss_pct"), 2.5, 0.3, 40.0),
+        "TRADING_TAKE_PROFIT_PCT": _safe_float(data.get("take_profit_pct"), 6.0, 0.5, 200.0),
+        "TRADING_TRAILING_STOP_PCT": _safe_float(data.get("trailing_stop_pct"), 1.5, 0.0, 25.0),
+        "TRADING_FLATTEN_EOD": _safe_bool_str(data.get("flatten_eod"), True),
+        "TRADING_PDT_GUARD": _safe_bool_str(data.get("pdt_guard"), False),
+        "TRADING_POLL_SECONDS": _safe_int(data.get("poll_seconds"), 60, 15, 900),
     }
 
     for env_key, field in (("ALPACA_API_KEY", "alpaca_api_key"), ("ALPACA_API_SECRET", "alpaca_api_secret")):
@@ -615,14 +822,20 @@ def trading_save_settings_api():
         _save_desk_settings(updates)
     except Exception as exc:
         return jsonify({"ok": False, "error": str(exc)}), 400
-    return jsonify({"ok": True, "message": f"Saved trading rules ({mode.upper()} mode, {strategy})."})
+    return jsonify({"ok": True, "message": f"Saved trading rules ({mode.upper()} · {strategy} · {sizing_mode})."})
 
 
 @bp.route("/api/trading/sim/reset", methods=["POST"])
 def trading_sim_reset_api():
+    data = request.get_json(silent=True) or {}
+    try:
+        amt = float(str(data.get("amount", 100.0)).strip())
+    except (ValueError, TypeError):
+        amt = 100.0
+    amt = max(1.0, min(1_000_000.0, amt))
     conn = trading_store.connect()
     try:
-        trading_store.sim_reset(conn, 25000.0)
+        trading_store.sim_reset(conn, amt)
     finally:
         conn.close()
-    return jsonify({"ok": True, "message": "Simulator reset to $25,000 cash."})
+    return jsonify({"ok": True, "amount": amt, "message": f"Simulator reset to ${amt:,.2f} cash."})
