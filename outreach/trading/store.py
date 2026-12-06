@@ -120,8 +120,30 @@ CREATE TABLE IF NOT EXISTS trading_macro_state (
     updated_at TEXT NOT NULL DEFAULT ''
 );
 
+CREATE TABLE IF NOT EXISTS trading_closed_trades (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    mode TEXT NOT NULL DEFAULT 'sim',
+    symbol TEXT NOT NULL,
+    side TEXT NOT NULL DEFAULT 'long',
+    setup_tag TEXT NOT NULL DEFAULT '',
+    sector TEXT NOT NULL DEFAULT '',
+    session_bucket TEXT NOT NULL DEFAULT '',
+    entry_price REAL NOT NULL DEFAULT 0.0,
+    exit_price REAL NOT NULL DEFAULT 0.0,
+    qty REAL NOT NULL DEFAULT 0.0,
+    pnl_usd REAL NOT NULL DEFAULT 0.0,
+    pnl_pct REAL NOT NULL DEFAULT 0.0,
+    r_multiple REAL NOT NULL DEFAULT 0.0,
+    hold_minutes REAL NOT NULL DEFAULT 0.0,
+    exit_reason TEXT NOT NULL DEFAULT '',
+    thesis_text TEXT NOT NULL DEFAULT '',
+    closed_at TEXT NOT NULL
+);
+
 CREATE INDEX IF NOT EXISTS idx_trading_orders_created ON trading_orders(created_at);
 CREATE INDEX IF NOT EXISTS idx_trading_orders_symbol ON trading_orders(symbol);
+CREATE INDEX IF NOT EXISTS idx_trading_closed_mode ON trading_closed_trades(mode, closed_at);
+CREATE INDEX IF NOT EXISTS idx_trading_closed_setup ON trading_closed_trades(setup_tag, session_bucket);
 """
 
 _WL_MIGRATIONS: tuple[tuple[str, str], ...] = (
@@ -139,6 +161,19 @@ _WL_MIGRATIONS: tuple[tuple[str, str], ...] = (
 _POS_MIGRATIONS: tuple[tuple[str, str], ...] = (
     ("side", "TEXT NOT NULL DEFAULT 'long'"),
     ("peak_price", "REAL NOT NULL DEFAULT 0.0"),
+)
+
+_PEAK_MIGRATIONS: tuple[tuple[str, str], ...] = (
+    ("opened_at", "TEXT NOT NULL DEFAULT ''"),
+    ("entry_price", "REAL NOT NULL DEFAULT 0.0"),
+    ("setup_tag", "TEXT NOT NULL DEFAULT ''"),
+    ("sector", "TEXT NOT NULL DEFAULT ''"),
+    ("session_bucket", "TEXT NOT NULL DEFAULT ''"),
+    ("target_price", "REAL NOT NULL DEFAULT 0.0"),
+    ("stop_price", "REAL NOT NULL DEFAULT 0.0"),
+    ("est_minutes", "INTEGER NOT NULL DEFAULT 0"),
+    ("conviction", "INTEGER NOT NULL DEFAULT 0"),
+    ("thesis_text", "TEXT NOT NULL DEFAULT ''"),
 )
 
 
@@ -163,6 +198,10 @@ def ensure_tables(conn: sqlite3.Connection) -> None:
     for col, coldef in _POS_MIGRATIONS:
         if col not in pos_cols:
             conn.execute(f"ALTER TABLE trading_sim_positions ADD COLUMN {col} {coldef}")
+    pk_cols = {r[1] for r in conn.execute("PRAGMA table_info(trading_position_peaks)").fetchall()}
+    for col, coldef in _PEAK_MIGRATIONS:
+        if col not in pk_cols:
+            conn.execute(f"ALTER TABLE trading_position_peaks ADD COLUMN {col} {coldef}")
 
     ts = _now()
     today = ts[:10]
@@ -332,6 +371,69 @@ def clear_position_peak(conn: sqlite3.Connection, symbol: str) -> None:
     conn.commit()
 
 
+def save_position_context(
+    conn: sqlite3.Connection,
+    symbol: str,
+    *,
+    side: str,
+    entry_price: float,
+    setup_tag: str = "",
+    sector: str = "",
+    session_bucket: str = "",
+    target_price: float = 0.0,
+    stop_price: float = 0.0,
+    est_minutes: int = 0,
+    conviction: int = 0,
+    thesis_text: str = "",
+    opened_at: str | None = None,
+) -> None:
+    """Persist open position entry timestamp, target/stop levels, and 1-sentence trade thesis."""
+    ensure_tables(conn)
+    sym = clean_symbol(symbol)
+    s = "short" if str(side).lower() == "short" else "long"
+    ts = opened_at or _now()
+    px = round(float(entry_price or 0.0), 4)
+    conn.execute(
+        """INSERT INTO trading_position_peaks
+           (symbol, side, peak_price, updated_at, opened_at, entry_price, setup_tag, sector,
+            session_bucket, target_price, stop_price, est_minutes, conviction, thesis_text)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(symbol) DO UPDATE SET
+             side = excluded.side,
+             peak_price = CASE WHEN peak_price > 0 THEN peak_price ELSE excluded.peak_price END,
+             updated_at = excluded.updated_at,
+             opened_at = CASE WHEN opened_at != '' THEN opened_at ELSE excluded.opened_at END,
+             entry_price = excluded.entry_price,
+             setup_tag = excluded.setup_tag,
+             sector = excluded.sector,
+             session_bucket = excluded.session_bucket,
+             target_price = excluded.target_price,
+             stop_price = excluded.stop_price,
+             est_minutes = excluded.est_minutes,
+             conviction = excluded.conviction,
+             thesis_text = excluded.thesis_text""",
+        (
+            sym, s, px, _now(), ts, px,
+            str(setup_tag or "")[:60], str(sector or "")[:60], str(session_bucket or "")[:24],
+            round(float(target_price or 0.0), 4), round(float(stop_price or 0.0), 4),
+            int(est_minutes or 0), int(conviction or 0), str(thesis_text or "")[:400],
+        ),
+    )
+    conn.commit()
+
+
+def get_position_context(conn: sqlite3.Connection, symbol: str) -> dict[str, Any]:
+    ensure_tables(conn)
+    row = conn.execute("SELECT * FROM trading_position_peaks WHERE symbol = ?", (clean_symbol(symbol),)).fetchone()
+    return dict(row) if row else {}
+
+
+def list_position_contexts(conn: sqlite3.Connection) -> dict[str, dict[str, Any]]:
+    ensure_tables(conn)
+    rows = conn.execute("SELECT * FROM trading_position_peaks").fetchall()
+    return {str(r["symbol"]): dict(r) for r in rows}
+
+
 def record_order(
     conn: sqlite3.Connection,
     *,
@@ -453,6 +555,7 @@ def sim_list_positions(conn: sqlite3.Connection) -> list[dict[str, Any]]:
             "market_value": round(mv, 2),
             "unrealized_pl": round(pnl, 2),
             "unrealized_plpc": round(pnl_pct, 2),
+            "opened_at": str(d.get("opened_at") or ""),
         })
     return out
 
@@ -484,6 +587,8 @@ def sim_get_account(conn: sqlite3.Connection) -> dict[str, Any]:
         "account_label": f"Built-In 2-Way Simulator (Start ${starting:,.2f})",
         "cash": round(cash, 2),
         "buying_power": round(cash, 2),
+        "settled_cash": round(cash, 2),
+        "account_type": "sim",
         "equity": equity,
         "starting_equity": round(starting, 2),
         "last_equity": round(day_start, 2),
@@ -749,4 +854,212 @@ def load_macro_state(conn: sqlite3.Connection) -> dict[str, Any]:
         "signals": macro.get("signals") or {},
         "sec_recent": sec_recent,
         "updated_at": str(row["updated_at"] or ""),
+    }
+
+
+# --- Closed-Trade Performance Feedback Loop ---
+
+def record_closed_trade(
+    conn: sqlite3.Connection,
+    *,
+    mode: str,
+    symbol: str,
+    side: str,
+    setup_tag: str = "",
+    sector: str = "",
+    session_bucket: str = "",
+    entry_price: float = 0.0,
+    exit_price: float = 0.0,
+    qty: float = 0.0,
+    pnl_usd: float = 0.0,
+    pnl_pct: float = 0.0,
+    r_multiple: float = 0.0,
+    hold_minutes: float = 0.0,
+    exit_reason: str = "",
+    thesis_text: str = "",
+    closed_at: str | None = None,
+) -> int:
+    ensure_tables(conn)
+    cur = conn.execute(
+        """INSERT INTO trading_closed_trades
+           (mode, symbol, side, setup_tag, sector, session_bucket, entry_price, exit_price,
+            qty, pnl_usd, pnl_pct, r_multiple, hold_minutes, exit_reason, thesis_text, closed_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+        (
+            str(mode or "sim").lower(),
+            clean_symbol(symbol),
+            "short" if str(side or "").lower() == "short" else "long",
+            str(setup_tag or "")[:60],
+            str(sector or "")[:60],
+            str(session_bucket or "")[:24],
+            round(float(entry_price or 0.0), 4),
+            round(float(exit_price or 0.0), 4),
+            round(float(qty or 0.0), 6),
+            round(float(pnl_usd or 0.0), 2),
+            round(float(pnl_pct or 0.0), 2),
+            round(float(r_multiple or 0.0), 2),
+            round(max(0.0, float(hold_minutes or 0.0)), 1),
+            str(exit_reason or "")[:240],
+            str(thesis_text or "")[:400],
+            closed_at or _now(),
+        ),
+    )
+    conn.commit()
+    return int(cur.lastrowid or 0)
+
+
+def list_closed_trades(
+    conn: sqlite3.Connection,
+    *,
+    mode: str | None = None,
+    limit: int = 30,
+) -> list[dict[str, Any]]:
+    ensure_tables(conn)
+    if mode:
+        rows = conn.execute(
+            "SELECT * FROM trading_closed_trades WHERE mode = ? ORDER BY id DESC LIMIT ?",
+            (str(mode).lower(), max(1, int(limit))),
+        ).fetchall()
+    else:
+        rows = conn.execute(
+            "SELECT * FROM trading_closed_trades ORDER BY id DESC LIMIT ?",
+            (max(1, int(limit)),),
+        ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def performance_feedback(
+    conn: sqlite3.Connection,
+    *,
+    mode: str | None = None,
+    setup_tag: str = "",
+    sector: str = "",
+    session_bucket: str = "",
+) -> dict[str, Any]:
+    """Bayesian-shrunk rolling feedback multiplier (0.65x..1.25x) + auto-throttle on bleeding buckets."""
+    ensure_tables(conn)
+    m_sql = " AND mode = ?" if mode else ""
+    m_params: tuple[Any, ...] = (str(mode).lower(),) if mode else ()
+
+    def _query(where: str, params: tuple[Any, ...]) -> list[dict[str, Any]]:
+        rows = conn.execute(
+            f"SELECT pnl_usd, r_multiple FROM trading_closed_trades WHERE 1=1{m_sql}{where} ORDER BY id DESC LIMIT 30",
+            m_params + params,
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    # Prefer the most specific bucket with >= 2 trades, cascading to broader context
+    rows: list[dict[str, Any]] = []
+    scope = "prior"
+    if setup_tag and session_bucket:
+        rows = _query(" AND setup_tag = ? AND session_bucket = ?", (setup_tag, session_bucket))
+        if len(rows) >= 2:
+            scope = f"{setup_tag}/{session_bucket}"
+    if len(rows) < 2 and setup_tag and sector:
+        rows = _query(" AND setup_tag = ? AND sector = ?", (setup_tag, sector))
+        if len(rows) >= 2:
+            scope = f"{setup_tag}/{sector}"
+    if len(rows) < 2 and setup_tag:
+        rows = _query(" AND setup_tag = ?", (setup_tag,))
+        if len(rows) >= 2:
+            scope = setup_tag
+    if len(rows) < 2:
+        rows = _query("", ())
+        if rows:
+            scope = "overall"
+
+    n = len(rows)
+    if n == 0:
+        return {
+            "scope": "prior",
+            "trades": 0,
+            "win_rate": 0.50,
+            "avg_r": 0.20,
+            "multiplier": 1.0,
+            "throttled": False,
+            "throttle_reason": "",
+        }
+
+    wins = sum(1 for r in rows if float(r["pnl_usd"] or 0.0) > 0.0)
+    raw_wr = wins / n
+    raw_r = sum(float(r["r_multiple"] or 0.0) for r in rows) / n
+
+    # Bayesian shrinkage toward neutral prior (n0=4, prior_wr=0.50, prior_r=0.20)
+    n0 = 4.0
+    smooth_wr = (wins + n0 * 0.50) / (n + n0)
+    smooth_r = (sum(float(r["r_multiple"] or 0.0) for r in rows) + n0 * 0.20) / (n + n0)
+    mult = max(0.65, min(1.25, 1.0 + (smooth_r - 0.20) * 0.28 + (smooth_wr - 0.50) * 0.40))
+
+    throttled = n >= 6 and raw_wr < 0.25 and raw_r < -0.40
+    throttle_reason = (
+        f"Feedback auto-throttle on {scope}: {wins}/{n} wins ({raw_wr*100:.0f}%), avg {raw_r:+.2f}R"
+        if throttled else ""
+    )
+    return {
+        "scope": scope,
+        "trades": n,
+        "win_rate": round(raw_wr, 3),
+        "avg_r": round(raw_r, 2),
+        "multiplier": round(mult, 2),
+        "throttled": throttled,
+        "throttle_reason": throttle_reason,
+    }
+
+
+def performance_summary(conn: sqlite3.Connection, *, mode: str | None = None) -> dict[str, Any]:
+    """Aggregate closed-trade statistics and per-setup/session breakdown for the Trading UI & companion."""
+    ensure_tables(conn)
+    trades = list_closed_trades(conn, mode=mode, limit=200)
+    total = len(trades)
+    if total == 0:
+        return {
+            "total_trades": 0,
+            "wins": 0,
+            "losses": 0,
+            "win_rate_pct": 0.0,
+            "avg_r": 0.0,
+            "total_pnl_usd": 0.0,
+            "avg_hold_minutes": 0.0,
+            "by_bucket": [],
+        }
+    wins = sum(1 for t in trades if float(t["pnl_usd"] or 0.0) > 0.0)
+    losses = total - wins
+    tot_pnl = round(sum(float(t["pnl_usd"] or 0.0) for t in trades), 2)
+    avg_r = round(sum(float(t["r_multiple"] or 0.0) for t in trades) / total, 2)
+    avg_hold = round(sum(float(t["hold_minutes"] or 0.0) for t in trades) / total, 1)
+
+    buckets: dict[str, dict[str, Any]] = {}
+    for t in trades:
+        key = f"{t.get('setup_tag') or 'general'} / {t.get('session_bucket') or 'session'}"
+        b = buckets.setdefault(key, {"bucket": key, "trades": 0, "wins": 0, "r_sum": 0.0, "pnl": 0.0})
+        b["trades"] += 1
+        if float(t["pnl_usd"] or 0.0) > 0.0:
+            b["wins"] += 1
+        b["r_sum"] += float(t["r_multiple"] or 0.0)
+        b["pnl"] += float(t["pnl_usd"] or 0.0)
+
+    by_bucket: list[dict[str, Any]] = []
+    for b in buckets.values():
+        n = b["trades"]
+        wr = b["wins"] / n
+        ar = b["r_sum"] / n
+        throttled = n >= 6 and wr < 0.25 and ar < -0.40
+        by_bucket.append({
+            "bucket": b["bucket"],
+            "trades": n,
+            "win_rate_pct": round(wr * 100.0, 1),
+            "avg_r": round(ar, 2),
+            "pnl_usd": round(b["pnl"], 2),
+            "throttled": throttled,
+        })
+    by_bucket.sort(key=lambda x: (-x["trades"], -x["avg_r"]))
+    return {
+        "total_trades": total,
+        "wins": wins,
+        "losses": losses,
+        "win_rate_pct": round((wins / total) * 100.0, 1),
+        "avg_r": avg_r,
+        "total_pnl_usd": tot_pnl,
+        "avg_hold_minutes": avg_hold,
+        "by_bucket": by_bucket[:10],
     }

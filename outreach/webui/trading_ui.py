@@ -49,6 +49,12 @@ _TRADING_KEYS = (
     "TRADING_TARGET_RESET_BASE_USD",
     "TRADING_TARGET_ACTION",
     "TRADING_USE_LIVE_INTEL",
+    "TRADING_MIN_RR_RATIO",
+    "TRADING_MAX_SPREAD_PCT",
+    "TRADING_TIME_STOP_MINUTES",
+    "TRADING_ROTATE_ENABLED",
+    "TRADING_USE_BRACKET_ORDERS",
+    "TRADING_RESPECT_SETTLED_CASH",
     "ALPACA_API_KEY",
     "ALPACA_API_SECRET",
 )
@@ -187,6 +193,9 @@ def _render_trading_page() -> str:
         vault_total = trading_store.total_swept_profit(conn, mode=mode)
         target_locked = trading_store.target_hit_today(conn, mode=mode)
         macro_state = trading_store.load_macro_state(conn)
+        pos_contexts = trading_store.list_position_contexts(conn)
+        perf_summary = trading_store.performance_summary(conn, mode=mode)
+        closed_trades = trading_store.list_closed_trades(conn, mode=mode, limit=20)
     finally:
         conn.close()
 
@@ -231,7 +240,7 @@ def _render_trading_page() -> str:
             f'</div>'
         )
 
-    # Open positions rows
+    # Open positions rows (with active 1-sentence Trade Thesis, Target/Stop & ETA)
     pos_rows = ""
     for p in positions:
         pl = float(p.get("unrealized_pl") or 0.0)
@@ -239,15 +248,27 @@ def _render_trading_page() -> str:
         sym_esc = html.escape(str(p["symbol"]))
         side = str(p.get("side") or "long").lower()
         close_lbl = "Cover Short" if side == "short" else "Close Long"
+        ctx = pos_contexts.get(str(p["symbol"]).upper()) or {}
+        tp_px = float(ctx.get("target_price") or 0.0)
+        sl_px = float(ctx.get("stop_price") or 0.0)
+        eta_m = int(ctx.get("est_minutes") or 0)
+        thesis_txt = str(ctx.get("thesis_text") or "").strip()
+        lvl_line = ""
+        if tp_px > 0 and sl_px > 0:
+            eta_s = f" · ETA ~{eta_m}m" if 0 < eta_m < 360 else ""
+            lvl_line = f"<div style='font-size:11px;color:#93f5ee;font-weight:700'>Target ${tp_px:,.2f} · Stop ${sl_px:,.2f}{eta_s}</div>"
+        thesis_cell = (
+            f"{lvl_line}<div style='font-size:11px;opacity:.9;margin-top:2px'>{html.escape(thesis_txt or 'Active position tracked with stop/trailing & time-stop protection')}</div>"
+        )
         pos_rows += (
             f"<tr>"
             f"<td><strong>{sym_esc}</strong></td>"
             f"<td>{_side_badge(side)}</td>"
             f"<td>{float(p['qty']):.4f}</td>"
-            f"<td>${float(p['avg_entry_price']):,.2f}</td>"
-            f"<td>${float(p['current_price']):,.2f}</td>"
+            f"<td>${float(p['avg_entry_price']):,.2f} → ${float(p['current_price']):,.2f}</td>"
             f"<td><strong>${float(p['market_value']):,.2f}</strong></td>"
             f"<td style='color:{pl_col};font-weight:800'>${pl:+,.2f} ({float(p['unrealized_plpc']):+.2f}%)</td>"
+            f"<td>{thesis_cell}</td>"
             f"<td><button type='button' onclick=\"placeOrder('{sym_esc}','sell')\" style='padding:5px 10px;font-size:12px;background:#c9031e'>{close_lbl}</button></td>"
             f"</tr>"
         )
@@ -256,6 +277,38 @@ def _render_trading_page() -> str:
             "<tr><td colspan='8' class='muted'>No open positions yet. Click "
             "<strong>Scan Movers &amp; Signals Now</strong> and test a Long/Short entry or turn Autopilot ON.</td></tr>"
         )
+
+    # Closed-trade feedback analytics & ledger
+    bucket_chips = ""
+    for b in perf_summary.get("by_bucket") or []:
+        b_bg = "#5c0814" if b.get("throttled") else ("#083b2e" if float(b.get("avg_r") or 0.0) >= 0 else "#1f2937")
+        b_bd = "#ff7b8a" if b.get("throttled") else "#00beb6"
+        th_tag = " · THROTTLED" if b.get("throttled") else ""
+        bucket_chips += (
+            f"<div style='padding:6px 10px;border-radius:8px;background:{b_bg};border:1px solid {b_bd};font-size:12px'>"
+            f"<strong>{html.escape(str(b['bucket']))}</strong> · {b['trades']} tr · WR {b['win_rate_pct']:.0f}% · Avg {b['avg_r']:+.2f}R{th_tag}"
+            f"</div>"
+        )
+    if not bucket_chips:
+        bucket_chips = "<span class='muted' style='font-size:12px'>Feedback loop learns automatically after your first closed trade (Bayesian multiplier 0.65x–1.25x &amp; auto-throttle on bleeding setups).</span>"
+
+    closed_rows = ""
+    for ct in closed_trades:
+        c_pnl = float(ct.get("pnl_usd") or 0.0)
+        c_col = "#7bf5c7" if c_pnl >= 0 else "#ffb3bc"
+        closed_rows += (
+            f"<tr>"
+            f"<td style='white-space:nowrap;font-size:12px'>{html.escape(str(ct.get('closed_at') or '')[:16].replace('T',' '))}</td>"
+            f"<td><strong>{html.escape(str(ct.get('symbol') or ''))}</strong> {_side_badge(ct.get('side') or 'long')}</td>"
+            f"<td>${float(ct.get('entry_price') or 0):,.2f} → ${float(ct.get('exit_price') or 0):,.2f}</td>"
+            f"<td style='color:{c_col};font-weight:800'>${c_pnl:+,.2f} ({float(ct.get('pnl_pct') or 0):+.2f}%) · {float(ct.get('r_multiple') or 0):+.2f}R</td>"
+            f"<td style='font-size:12px'>{float(ct.get('hold_minutes') or 0):.0f}m · {html.escape(str(ct.get('session_bucket') or ''))}</td>"
+            f"<td style='font-size:12px'>{html.escape(str(ct.get('exit_reason') or ''))}"
+            + (f"<div style='font-size:11px;opacity:.75;margin-top:2px'>{html.escape(str(ct.get('thesis_text') or ''))}</div>" if ct.get("thesis_text") else "")
+            + "</td></tr>"
+        )
+    if not closed_rows:
+        closed_rows = "<tr><td colspan='6' class='muted'>No closed trades recorded yet in this mode.</td></tr>"
 
     # Watchlist & live movers rows
     wl_rows = ""
@@ -533,11 +586,31 @@ def _render_trading_page() -> str:
 </div>
 
 <div class="card">
-  <h2>Open Positions (Long &amp; Short)</h2>
+  <h2>Open Positions (Long &amp; Short · Mandatory Trade Thesis)</h2>
   <div style="overflow-x:auto">
     <table class="tr-table">
-      <thead><tr><th>Ticker</th><th>Side</th><th>Shares</th><th>Avg Entry</th><th>Last</th><th>Market Value</th><th>Unrealized P&amp;L</th><th>Action</th></tr></thead>
+      <thead><tr><th>Ticker</th><th>Side</th><th>Shares</th><th>Entry → Last</th><th>Market Value</th><th>Unrealized P&amp;L</th><th>Active Thesis &amp; Target / Stop</th><th>Action</th></tr></thead>
       <tbody>{pos_rows}</tbody>
+    </table>
+  </div>
+</div>
+
+<div class="card">
+  <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px">
+    <h2 style="margin:0">Closed-Trade Edge &amp; Self-Tuning Feedback Loop</h2>
+    <div style="display:flex;gap:10px;flex-wrap:wrap;font-size:13px">
+      <span><strong>{perf_summary['total_trades']}</strong> Closed</span>
+      <span>Win Rate: <strong style="color:#7bf5c7">{perf_summary['win_rate_pct']:.1f}%</strong></span>
+      <span>Avg R: <strong style="color:#93f5ee">{perf_summary['avg_r']:+.2f}R</strong></span>
+      <span>Realized P&amp;L: <strong style="color:{('#7bf5c7' if perf_summary['total_pnl_usd'] >= 0 else '#ffb3bc')}">${perf_summary['total_pnl_usd']:+,.2f}</strong></span>
+      <span>Avg Hold: <strong>{perf_summary['avg_hold_minutes']:.0f}m</strong></span>
+    </div>
+  </div>
+  <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:10px">{bucket_chips}</div>
+  <div style="overflow-x:auto;margin-top:10px">
+    <table class="tr-table">
+      <thead><tr><th>Closed</th><th>Ticker</th><th>Entry → Exit</th><th>P&amp;L / R-Mult</th><th>Hold / Session</th><th>Exit Reason &amp; Entry Thesis</th></tr></thead>
+      <tbody>{closed_rows}</tbody>
     </table>
   </div>
 </div>
@@ -668,6 +741,33 @@ def _render_trading_page() -> str:
         <select name="target_action">
           <option value="flatten_sweep_pause"{_sel(rules['target_action'] == 'flatten_sweep_pause')}>Flatten All, Sweep Profit &amp; Pause Today</option>
           <option value="flatten_sweep_continue"{_sel(rules['target_action'] == 'flatten_sweep_continue')}>Flatten All, Sweep Profit &amp; Keep Trading Base</option>
+        </select>
+      </label>
+      <label>Min Reward-to-Risk Ratio (Thesis Gate)
+        <input name="min_rr_ratio" value="{rules['min_rr_ratio']:.2f}">
+      </label>
+      <label>Max Live Bid-Ask Spread (% · Liquidity Filter)
+        <input name="max_spread_pct" value="{rules['max_spread_pct']:.2f}">
+      </label>
+      <label>Stagnant Trade Time-Stop (Minutes · 0=Off)
+        <input name="time_stop_minutes" value="{rules['time_stop_minutes']}">
+      </label>
+      <label>Active Capital Rotation (Divest Stalled → Stronger Mover)
+        <select name="rotate_enabled">
+          <option value="1"{_sel(bool(rules['rotate_enabled']))}>Enabled — Rotate Stalled Positions into 80+ Conv Movers</option>
+          <option value="0"{_sel(not bool(rules['rotate_enabled']))}>Off — Hold Until Stop/Target/Time-Stop</option>
+        </select>
+      </label>
+      <label>Exchange-Native Bracket Orders (Alpaca Whole Shares)
+        <select name="use_bracket_orders">
+          <option value="1"{_sel(bool(rules['use_bracket_orders']))}>Enabled — Attach Server-Side Take-Profit &amp; Stop-Loss</option>
+          <option value="0"{_sel(not bool(rules['use_bracket_orders']))}>Simple Market Orders Only</option>
+        </select>
+      </label>
+      <label>Settled-Cash Guard (Cash Accounts · Avoid GFV)
+        <select name="respect_settled_cash">
+          <option value="1"{_sel(bool(rules['respect_settled_cash']))}>Enabled — Trade Settled Cash Only on Cash Accounts</option>
+          <option value="0"{_sel(not bool(rules['respect_settled_cash']))}>Use Full Reported Buying Power</option>
         </select>
       </label>
       <label>Alpaca API Key ID
@@ -948,6 +1048,19 @@ def trading_intel_api():
     return jsonify({"ok": True, "macro": macro})
 
 
+@bp.route("/api/trading/performance")
+def trading_performance_api():
+    _sync_trading_env()
+    mode = engine.active_rules()["mode"]
+    conn = trading_store.connect()
+    try:
+        summary = trading_store.performance_summary(conn, mode=mode)
+        trades = trading_store.list_closed_trades(conn, mode=mode, limit=40)
+    finally:
+        conn.close()
+    return jsonify({"ok": True, "mode": mode, "summary": summary, "closed_trades": trades})
+
+
 @bp.route("/api/trading/order", methods=["POST"])
 def trading_manual_order_api():
     _sync_trading_env()
@@ -1033,6 +1146,12 @@ def trading_save_settings_api():
         "TRADING_TARGET_RESET_BASE_USD": _safe_float(data.get("target_reset_base_usd"), 1.0, 1.0, 100_000.0),
         "TRADING_TARGET_ACTION": target_action,
         "TRADING_USE_LIVE_INTEL": _safe_bool_str(data.get("use_live_intel"), True),
+        "TRADING_MIN_RR_RATIO": _safe_float(data.get("min_rr_ratio"), 1.8, 0.5, 10.0),
+        "TRADING_MAX_SPREAD_PCT": _safe_float(data.get("max_spread_pct"), 0.60, 0.05, 5.0),
+        "TRADING_TIME_STOP_MINUTES": _safe_int(data.get("time_stop_minutes"), 25, 0, 240),
+        "TRADING_ROTATE_ENABLED": _safe_bool_str(data.get("rotate_enabled"), True),
+        "TRADING_USE_BRACKET_ORDERS": _safe_bool_str(data.get("use_bracket_orders"), True),
+        "TRADING_RESPECT_SETTLED_CASH": _safe_bool_str(data.get("respect_settled_cash"), True),
     }
 
     for env_key, field in (("ALPACA_API_KEY", "alpaca_api_key"), ("ALPACA_API_SECRET", "alpaca_api_secret")):

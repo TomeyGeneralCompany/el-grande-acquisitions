@@ -18,7 +18,7 @@ from acquisitions import diligence as acq_diligence
 from acquisitions import documents as acq_docs
 from acquisitions import multichannel as acq_multi
 from acquisitions import notifier as acq_notifier
-from acquisitions import offmarket as acq_offmarket
+from acquisitions import chambers as acq_chambers, offmarket as acq_offmarket
 from acquisitions import pursuer as acq_pursuer
 from acquisitions import scanner as acq_scanner
 from acquisitions import store as acq_store
@@ -138,6 +138,11 @@ def _render_acquisitions_page(stage_filter: str = "", filter_mode: str = "") -> 
     digest_hour = _cfg("ACQ_DIGEST_HOUR", "8")
     offmarket_enabled = _cfg("ACQ_OFFMARKET_ENABLED", "0") == "1"
     offmarket_niches = _cfg("ACQ_OFFMARKET_NICHES", ", ".join(acq_offmarket.DEFAULT_OFFMARKET_NICHES))
+    chamber_enabled = _cfg("ACQ_CHAMBER_ENABLED", "1") != "0"
+    chamber_urls = _cfg("ACQ_CHAMBER_URLS", "").replace("; ", "\n")
+    followup_enabled = _cfg("ACQ_FOLLOWUP_ENABLED", "1") != "0"
+    followup_day2 = _cfg("ACQ_FOLLOWUP_DAY2", "4")
+    followup_day3 = _cfg("ACQ_FOLLOWUP_DAY3", "10")
     guardrails_enabled = _cfg("ACQ_GUARDRAILS_ENABLED", "1") != "0"
     max_price = _cfg("ACQ_MAX_PRICE", "")
     daily_cap = _cfg("ACQ_DAILY_SEND_CAP", "15")
@@ -408,6 +413,7 @@ def _render_acquisitions_page(stage_filter: str = "", filter_mode: str = "") -> 
   <div class="acq-actions">
     <button type="button" onclick="runAction('/api/acquisitions/scan','Scanning business brokerages & real estate platforms…')">Scan Brokerages Now</button>
     <button type="button" onclick="runAction('/api/acquisitions/offmarket-scan','Finding unlisted retiring local owners directly…')" style="background:#000;border:1px solid #fde68a;color:#fde68a">Scan Off-Market Owners</button>
+    <button type="button" onclick="runAction('/api/acquisitions/chambers/scan','Harvesting Northern Michigan Chambers of Commerce for 20+ yr retiring-owner businesses…')" style="background:#000;border:1px solid #00e5dc;color:#00e5dc">Scan Local Chambers (Retiring Owners)</button>
     <button type="button" class="secondary" onclick="runAction('/api/acquisitions/check-replies','Checking inbox for YES/NO replies, auto-bio screening & alerts…')">Check Replies &amp; Alert Me</button>
     <button type="button" class="secondary" onclick="runAction('/api/acquisitions/pursue','Sending prioritized zero-down & off-market emails…')">Send Queued Emails</button>
     <button type="button" class="secondary" onclick="runAction('/api/acquisitions/multichannel','Running Twilio SMS & broker contact-form outreach…')">Run SMS &amp; Forms</button>
@@ -527,6 +533,21 @@ def _render_acquisitions_page(stage_filter: str = "", filter_mode: str = "") -> 
         </select>
       </div>
       <div class="acq-field"><label>Off-Market Target Niches</label><input name="offmarket_niches" value="{html.escape(offmarket_niches)}"></div>
+      <div class="acq-field"><label>Local Chamber Retiring-Owner Harvester</label>
+        <select name="chamber_enabled">
+          <option value="1"{_sel(chamber_enabled)}>Enabled — Harvest Manistee, Ludington, Cadillac, Benzie &amp; Traverse Chambers</option>
+          <option value="0"{_sel(not chamber_enabled)}>Disabled</option>
+        </select>
+      </div>
+      <div class="acq-field"><label>Extra Chamber Directory URLs (Optional)</label><input name="chamber_urls" value="{html.escape(chamber_urls.replace(chr(10), '; '))}" placeholder="https://chamber.example/list/"></div>
+      <div class="acq-field"><label>Governed 3-Touch Follow-Up Cadence</label>
+        <select name="followup_enabled">
+          <option value="1"{_sel(followup_enabled)}>Enabled — 3 Touches (Auto-Stops Immediately on Any Reply)</option>
+          <option value="0"{_sel(not followup_enabled)}>Single Initial Touch Only</option>
+        </select>
+      </div>
+      <div class="acq-field"><label>Follow-Up Touch #2 Wait (Days)</label><input name="followup_day2" type="number" min="1" max="30" value="{html.escape(followup_day2)}"></div>
+      <div class="acq-field"><label>Final Touch #3 Total Day</label><input name="followup_day3" type="number" min="2" max="60" value="{html.escape(followup_day3)}"></div>
       <div class="acq-field"><label>Absentee-Owner Guardrail Alerts</label>
         <select name="guardrails_enabled">
           <option value="1"{_sel(guardrails_enabled)}>Enabled (Email/Push Only on Red Lines)</option>
@@ -1048,6 +1069,9 @@ def acquisitions_save_settings():
     brokerage_urls = _sanitize_env_line(data.get("brokerage_urls", ""), sep="; ")
     custom_queries = _sanitize_env_line(data.get("custom_queries", ""), sep="; ")
     offmarket_niches = _sanitize_env_line(data.get("offmarket_niches", ""), sep=", ")
+    chamber_urls = _sanitize_env_line(data.get("chamber_urls", ""), sep="; ")
+    followup_day2 = _safe_int(data.get("followup_day2"), 4, 1, 30)
+    followup_day3 = _safe_int(data.get("followup_day3"), 10, max(2, int(followup_day2) + 1), 60)
     alert_email = str(data.get("alert_email", "") or "").strip()
     push_url = str(data.get("push_url", "") or "").strip()
     if push_url and not push_url.startswith(("http://", "https://")):
@@ -1066,6 +1090,11 @@ def acquisitions_save_settings():
         "ACQ_ZERO_DOWN_ONLY": _flag("zero_down_only", "0"),
         "ACQ_OFFMARKET_ENABLED": _flag("offmarket_enabled", "0"),
         "ACQ_OFFMARKET_NICHES": offmarket_niches,
+        "ACQ_CHAMBER_ENABLED": _flag("chamber_enabled", "1"),
+        "ACQ_CHAMBER_URLS": chamber_urls,
+        "ACQ_FOLLOWUP_ENABLED": _flag("followup_enabled", "1"),
+        "ACQ_FOLLOWUP_DAY2": followup_day2,
+        "ACQ_FOLLOWUP_DAY3": followup_day3,
         "ACQ_GUARDRAILS_ENABLED": _flag("guardrails_enabled", "1"),
         "ACQ_SKIP_OVERPRICED": _flag("skip_overpriced", "0"),
         "ACQ_NOTE_RATE_PCT": note_rate,
@@ -1184,7 +1213,30 @@ def acquisitions_offmarket_scan_now():
     return jsonify({
         "ok": True,
         **res,
-        "message": f"Off-market scan complete: {res.get('new', 0)} direct retiring-owner target(s) queued ({res.get('local_new', 0)} from El Grande local directory, {res.get('web_new', 0)} from web).",
+        "message": (
+            f"Off-market scan complete: {res.get('new', 0)} direct retiring-owner target(s) queued "
+            f"({res.get('local_new', 0)} local DB, {res.get('web_new', 0)} web, {res.get('chamber_new', 0)} Chamber)."
+        ),
+    })
+
+
+@bp.route("/api/acquisitions/chambers/scan", methods=["POST"])
+def acquisitions_chambers_scan_now():
+    data = request.get_json(silent=True) or {}
+    custom = data.get("urls") if isinstance(data.get("urls"), list) else None
+    conn = acq_store.connect()
+    try:
+        res = acq_chambers.scan_chambers(conn, custom_urls=custom)
+    finally:
+        conn.close()
+    return jsonify({
+        "ok": True,
+        **res,
+        "message": (
+            f"Chamber harvest complete: scanned {res.get('chambers_scanned', 0)}/{res.get('chambers_total', 0)} Chambers, "
+            f"found {res.get('members_found', 0)} members, queued {res.get('new', 0)} new direct targets "
+            f"({res.get('aging_owners', 0)} aging/20+ yr owners)."
+        ),
     })
 
 

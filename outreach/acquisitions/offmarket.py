@@ -9,7 +9,7 @@ from typing import Any
 
 import httpx
 
-from acquisitions import scanner, store as acq_store
+from acquisitions import chambers, scanner, store as acq_store
 from core.logbook import get_logger
 
 log = get_logger(__name__)
@@ -134,8 +134,15 @@ def run_offmarket_scan(conn, *, max_queries: int = 3, max_per_query: int = 6) ->
     except Exception as exc:
         log.warning("Off-market web scan partial error: %s", exc)
 
-    total_new = local_res["new"] + web_new
-    total_found = local_res["checked"] + web_found
+    chamber_res = {"members_found": 0, "new": 0, "aging_owners": 0}
+    if os.environ.get("ACQ_CHAMBER_ENABLED", "1").strip().lower() not in ("0", "false", "no", "off"):
+        try:
+            chamber_res = chambers.scan_chambers(conn, max_per_chamber=8)
+        except Exception as exc:
+            log.warning("Chamber directory harvest skipped: %s", exc)
+
+    total_new = local_res["new"] + web_new + int(chamber_res.get("new") or 0)
+    total_found = local_res["checked"] + web_found + int(chamber_res.get("members_found") or 0)
     acq_store.record_run(
         conn,
         kind="offmarket",
@@ -143,7 +150,10 @@ def run_offmarket_scan(conn, *, max_queries: int = 3, max_per_query: int = 6) ->
         found_count=total_found,
         new_count=total_new,
         outcome="ok",
-        detail=f"Local DB: {local_res['new']} new | Web: {web_new} new",
+        detail=(
+            f"Local DB: {local_res['new']} new | Web: {web_new} new | "
+            f"Chambers: {int(chamber_res.get('new') or 0)} new ({int(chamber_res.get('aging_owners') or 0)} aging-owner)"
+        ),
         started_at=started,
         ended_at=datetime.now().isoformat(timespec="seconds"),
     )
@@ -152,4 +162,6 @@ def run_offmarket_scan(conn, *, max_queries: int = 3, max_per_query: int = 6) ->
         "new": total_new,
         "local_new": local_res["new"],
         "web_new": web_new,
+        "chamber_new": int(chamber_res.get("new") or 0),
+        "aging_owners": int(chamber_res.get("aging_owners") or 0),
     }

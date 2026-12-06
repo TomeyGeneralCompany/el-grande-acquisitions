@@ -46,16 +46,49 @@ Wishing you continued success,
 {contact_line}"""
 
 
-DEFAULT_FOLLOWUP_TEMPLATE = """Hi {broker_greeting},
+DEFAULT_FOLLOWUP_STEP2_TEMPLATE = """Hi {broker_greeting},
 
-Just following up on my earlier note regarding {deal_title}. {company} prioritizes zero-down / 100% seller-financed {asset_label} acquisitions (and flexible owner-carry deals), and we can move straight to NDA and paperwork if the seller is open to terms.
+Quick follow-up on my note from earlier this week about {deal_title}{location_phrase}. {company} is actively closing seller-financed {asset_label} acquisitions (including zero-down / flexible owner-carry structures) so sellers get steady monthly income without bank underwriting delays.
 
-Are they open to zero-down or seller financing, or should I take this one off my list?
+If the seller is open to owner-carry terms, could you send over the NDA and summary financials (CIM / P&L / rent roll)?
 
 Thanks,
 {sender_name}
 {sender_title}, {company}
 {contact_line}"""
+
+DEFAULT_FOLLOWUP_STEP3_TEMPLATE = """Hi {broker_greeting},
+
+Last quick check-in on {deal_title} so I don't clutter your inbox. If seller financing / owner-carry is off the table or the deal is already under contract, no problem at all — I'll close this file on my end.
+
+If terms are still on the table now or down the road, just reply anytime and we can move straight to NDA.
+
+Best regards,
+{sender_name}
+{sender_title}, {company}
+{contact_line}"""
+
+DEFAULT_OFFMARKET_STEP2_TEMPLATE = """Hi {broker_greeting},
+
+Just floating my earlier note back to the top regarding {deal_title}{location_phrase}. As a local buyer (not a broker), {company} structures confidential, zero-commission seller-financed retirement buyouts designed to keep your team, customers, and reputation intact while paying you dependable monthly income.
+
+Even if an exit is 1 to 3 years out, I'd be glad to have a brief, no-obligation 10-minute conversation whenever it's convenient.
+
+Best,
+{sender_name}
+{sender_title}, {company}
+{contact_line}"""
+
+DEFAULT_OFFMARKET_STEP3_TEMPLATE = """Hi {broker_greeting},
+
+Final brief note so I respect your time — I won't follow up again unless you'd like to talk. If you ever decide to explore a quiet, direct-to-owner transition for {deal_title} without broker fees, please keep my contact info handy and reach out anytime.
+
+Wishing you and your team continued success,
+{sender_name}
+{sender_title}, {company}
+{contact_line}"""
+
+DEFAULT_FOLLOWUP_TEMPLATE = DEFAULT_FOLLOWUP_STEP2_TEMPLATE
 
 
 def template_path() -> Path:
@@ -139,11 +172,19 @@ def compose_inquiry(deal: dict[str, Any], *, step: int = 1) -> tuple[str, str]:
             tpl = load_template()
             subject = f"Seller-Financing Buyer Inquiry — {deal_title[:72]}"
     elif step == 2:
-        tpl = DEFAULT_FOLLOWUP_TEMPLATE
-        subject = f"Re: Seller-Financing Buyer Inquiry — {deal_title[:72]}"
+        if is_offmarket:
+            tpl = DEFAULT_OFFMARKET_STEP2_TEMPLATE
+            subject = f"Re: Confidential Owner-to-Owner Inquiry — {deal_title[:65]}"
+        else:
+            tpl = DEFAULT_FOLLOWUP_STEP2_TEMPLATE
+            subject = f"Re: Seller-Financing Buyer Inquiry — {deal_title[:72]}"
     else:
-        tpl = DEFAULT_FOLLOWUP_TEMPLATE
-        subject = f"Final check-in — Seller financing for {deal_title[:68]}"
+        if is_offmarket:
+            tpl = DEFAULT_OFFMARKET_STEP3_TEMPLATE
+            subject = f"Closing the loop — {deal_title[:68]}"
+        else:
+            tpl = DEFAULT_FOLLOWUP_STEP3_TEMPLATE
+            subject = f"Final check-in — Seller financing for {deal_title[:68]}"
 
     fields = {
         "broker_greeting": broker_greeting,
@@ -185,8 +226,18 @@ def pursue_due_deals(conn, *, dry_run: bool = False, max_sends: int | None = Non
 
     zero_down_only = os.environ.get("ACQ_ZERO_DOWN_ONLY", "0").strip() == "1"
     skip_overpriced = os.environ.get("ACQ_SKIP_OVERPRICED", "0").strip() == "1"
+    fup_enabled = os.environ.get("ACQ_FOLLOWUP_ENABLED", "1").strip().lower() not in ("0", "false", "no", "off")
+    try:
+        day2_wait = max(1, min(30, int(os.environ.get("ACQ_FOLLOWUP_DAY2", "4") or "4")))
+    except ValueError:
+        day2_wait = 4
+    try:
+        day3_total = max(day2_wait + 1, min(60, int(os.environ.get("ACQ_FOLLOWUP_DAY3", "10") or "10")))
+    except ValueError:
+        day3_total = max(day2_wait + 1, 10)
+    max_steps = 3 if fup_enabled else 1
     due = acq_store.deals_due_for_pursuit(
-        conn, limit=remaining, max_steps=3, zero_down_only=zero_down_only, skip_overpriced=skip_overpriced
+        conn, limit=remaining, max_steps=max_steps, zero_down_only=zero_down_only, skip_overpriced=skip_overpriced
     )
     sent = 0
     errors: list[str] = []
@@ -220,7 +271,7 @@ def pursue_due_deals(conn, *, dry_run: bool = False, max_sends: int | None = Non
                 subject=subject,
                 body=body,
                 message_id=result.message_id or "",
-                followup_days=3 if step == 1 else 4,
+                followup_days=day2_wait if step == 1 else max(1, day3_total - day2_wait),
             )
             sent += 1
             log.info("Sent acquisition inquiry step %d to %s for %r", step, to_addr, deal.get("title"))

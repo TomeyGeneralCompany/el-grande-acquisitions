@@ -19,6 +19,7 @@ _ALPACA_URLS = {
     "paper": "https://paper-api.alpaca.markets",
     "live": "https://api.alpaca.markets",
 }
+_ALPACA_DATA_URL = "https://data.alpaca.markets"
 
 
 def active_mode() -> str:
@@ -103,6 +104,10 @@ def get_account(conn, mode: str | None = None) -> dict[str, Any]:
         last_eq = float(a.get("last_equity") or equity)
         cash = float(a.get("cash") or 0.0)
         bp = float(a.get("buying_power") or cash)
+        non_margin_bp = a.get("non_marginable_buying_power")
+        settled_cash = float(non_margin_bp) if non_margin_bp not in (None, "") else cash
+        mult_raw = float(a.get("multiplier") or (2 if a.get("shorting_enabled") else 1))
+        acct_type = "cash" if (mult_raw <= 1.0 or not a.get("shorting_enabled")) else "margin"
         day_pl = round(equity - last_eq, 2)
         day_pct = round((day_pl / last_eq * 100.0), 2) if last_eq > 0 else 0.0
         return {
@@ -111,6 +116,8 @@ def get_account(conn, mode: str | None = None) -> dict[str, Any]:
             "account_label": f"Alpaca {m.upper()} ({a.get('account_number', '')})",
             "cash": round(cash, 2),
             "buying_power": round(max(0.0, bp), 2),
+            "settled_cash": round(max(0.0, settled_cash), 2),
+            "account_type": acct_type,
             "equity": round(equity, 2),
             "last_equity": round(last_eq, 2),
             "day_pl": day_pl,
@@ -180,6 +187,47 @@ def is_shortable_on_alpaca(symbol: str, mode: str) -> tuple[bool, str]:
         return False, str(exc)
 
 
+def fetch_live_spread_pct(symbol: str, mode: str | None = None, ref_price: float = 0.0) -> float:
+    """Fetch live bid-ask spread % (Alpaca latest quote -> Yahoo quote -> 0.05% sim default)."""
+    m = mode or active_mode()
+    sym = trading_store.clean_symbol(symbol)
+    if m == "sim":
+        return 0.05
+    if alpaca_configured():
+        try:
+            r = httpx.get(
+                f"{_ALPACA_DATA_URL}/v2/stocks/{sym}/quotes/latest",
+                headers=_alpaca_headers(),
+                timeout=4.0,
+            )
+            if r.status_code == 200:
+                q = (r.json() or {}).get("quote") or {}
+                bid = float(q.get("bp") or 0.0)
+                ask = float(q.get("ap") or 0.0)
+                if bid > 0 and ask >= bid:
+                    mid = (bid + ask) / 2.0
+                    return round(((ask - bid) / mid) * 100.0, 3)
+        except Exception as exc:
+            log.debug("Alpaca spread quote fallback for %s: %s", sym, exc)
+    try:
+        r2 = httpx.get(
+            f"https://query1.finance.yahoo.com/v8/finance/chart/{sym}",
+            params={"interval": "5m", "range": "1d"},
+            headers={"User-Agent": "Mozilla/5.0"},
+            timeout=4.0,
+        )
+        if r2.status_code == 200:
+            meta = (((r2.json() or {}).get("chart") or {}).get("result") or [{}])[0].get("meta") or {}
+            bid = float(meta.get("bid") or 0.0)
+            ask = float(meta.get("ask") or 0.0)
+            if bid > 0 and ask >= bid:
+                mid = (bid + ask) / 2.0
+                return round(((ask - bid) / mid) * 100.0, 3)
+    except Exception:
+        pass
+    return 0.05
+
+
 def submit_notional_buy(
     conn,
     symbol: str,
@@ -187,41 +235,70 @@ def submit_notional_buy(
     *,
     ref_price: float,
     mode: str | None = None,
+    take_profit_price: float = 0.0,
+    stop_loss_price: float = 0.0,
+    use_bracket: bool = False,
 ) -> tuple[bool, dict[str, Any]]:
-    """Submit a market LONG entry (supports fractional shares down to $1.00 on Simulator & Alpaca!)."""
+    """Submit a market LONG entry (supports fractional $1+ OR exchange-native Alpaca bracket orders for >=1 share)."""
     m = mode or active_mode()
     sym = trading_store.clean_symbol(symbol)
     if m == "sim":
         try:
             fill = trading_store.sim_buy(conn, sym, notional_usd, ref_price)
-            return True, {**fill, "status": "filled", "broker_order_id": f"sim-buy-{sym}"}
+            return True, {**fill, "status": "filled", "broker_order_id": f"sim-buy-{sym}", "order_class": "sim"}
         except Exception as exc:
             return False, {"error": str(exc)}
     if not alpaca_configured():
         return False, {"error": "Alpaca API keys not configured"}
+
+    whole_qty = int(math.floor(float(notional_usd) / float(ref_price))) if ref_price > 0 else 0
+    attach_bracket = (
+        use_bracket
+        and whole_qty >= 1
+        and take_profit_price > ref_price > stop_loss_price > 0
+    )
+    if attach_bracket:
+        payload: dict[str, Any] = {
+            "symbol": sym,
+            "qty": str(whole_qty),
+            "side": "buy",
+            "type": "market",
+            "time_in_force": "day",
+            "order_class": "bracket",
+            "take_profit": {"limit_price": f"{round(float(take_profit_price), 2):.2f}"},
+            "stop_loss": {"stop_price": f"{round(float(stop_loss_price), 2):.2f}"},
+        }
+        order_class = "bracket"
+    else:
+        payload = {
+            "symbol": sym,
+            "notional": f"{max(1.0, round(float(notional_usd), 2)):.2f}",
+            "side": "buy",
+            "type": "market",
+            "time_in_force": "day",
+        }
+        order_class = "simple"
+
     try:
         r = httpx.post(
             f"{_ALPACA_URLS[m]}/v2/orders",
             headers=_alpaca_headers(),
-            json={
-                "symbol": sym,
-                "notional": f"{max(1.0, round(float(notional_usd), 2)):.2f}",
-                "side": "buy",
-                "type": "market",
-                "time_in_force": "day",
-            },
+            json=payload,
             timeout=12.0,
         )
         if r.status_code in (200, 201):
             d = r.json() or {}
-            qty = float(d.get("filled_qty") or d.get("qty") or (notional_usd / ref_price if ref_price > 0 else 0.0))
+            px = float(d.get("filled_avg_price") or ref_price)
+            qty = float(d.get("filled_qty") or d.get("qty") or (whole_qty if attach_bracket else (notional_usd / ref_price if ref_price > 0 else 0.0)))
+            notional_out = round(qty * px, 2) if attach_bracket else round(float(notional_usd), 2)
             return True, {
                 "symbol": sym, "side": "long",
-                "notional_usd": round(float(notional_usd), 2),
+                "notional_usd": notional_out,
                 "qty": round(qty, 6),
-                "fill_price": float(d.get("filled_avg_price") or ref_price),
+                "fill_price": px,
                 "status": str(d.get("status") or "accepted"),
                 "broker_order_id": str(d.get("id") or ""),
+                "order_class": order_class,
             }
         return False, {"error": f"Alpaca HTTP {r.status_code}: {r.text[:160]}"}
     except Exception as exc:
@@ -235,14 +312,17 @@ def submit_short_entry(
     *,
     ref_price: float,
     mode: str | None = None,
+    take_profit_price: float = 0.0,
+    stop_loss_price: float = 0.0,
+    use_bracket: bool = False,
 ) -> tuple[bool, dict[str, Any]]:
-    """Submit a legal SHORT entry (Simulator supports fractional $1+; Alpaca requires whole shortable shares)."""
+    """Submit a legal SHORT entry (Simulator supports fractional $1+; Alpaca whole shares with optional bracket legs)."""
     m = mode or active_mode()
     sym = trading_store.clean_symbol(symbol)
     if m == "sim":
         try:
             fill = trading_store.sim_short(conn, sym, notional_usd, ref_price)
-            return True, {**fill, "status": "filled", "broker_order_id": f"sim-short-{sym}"}
+            return True, {**fill, "status": "filled", "broker_order_id": f"sim-short-{sym}", "order_class": "sim"}
         except Exception as exc:
             return False, {"error": str(exc)}
     if not alpaca_configured():
@@ -261,17 +341,28 @@ def submit_short_entry(
                 f"Tip: Trade an inverse ETF like SQQQ/SOXS/TZA/DRIP/KOLD with $1 fractional BUY instead!"
             )
         }
+    attach_bracket = (
+        use_bracket
+        and stop_loss_price > ref_price > take_profit_price > 0
+    )
+    payload: dict[str, Any] = {
+        "symbol": sym,
+        "qty": str(whole_qty),
+        "side": "sell",
+        "type": "market",
+        "time_in_force": "day",
+    }
+    order_class = "simple"
+    if attach_bracket:
+        payload["order_class"] = "bracket"
+        payload["take_profit"] = {"limit_price": f"{round(float(take_profit_price), 2):.2f}"}
+        payload["stop_loss"] = {"stop_price": f"{round(float(stop_loss_price), 2):.2f}"}
+        order_class = "bracket"
     try:
         r = httpx.post(
             f"{_ALPACA_URLS[m]}/v2/orders",
             headers=_alpaca_headers(),
-            json={
-                "symbol": sym,
-                "qty": str(whole_qty),
-                "side": "sell",
-                "type": "market",
-                "time_in_force": "day",
-            },
+            json=payload,
             timeout=12.0,
         )
         if r.status_code in (200, 201):
@@ -284,6 +375,7 @@ def submit_short_entry(
                 "fill_price": px,
                 "status": str(d.get("status") or "accepted"),
                 "broker_order_id": str(d.get("id") or ""),
+                "order_class": order_class,
             }
         return False, {"error": f"Alpaca HTTP {r.status_code}: {r.text[:160]}"}
     except Exception as exc:

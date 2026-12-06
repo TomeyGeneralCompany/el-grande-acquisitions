@@ -643,5 +643,117 @@ class AcquisitionsTestCase(unittest.TestCase):
         self.assertEqual(r.status_code, 200)
         self.assertTrue(r.get_json()["ok"])
 
+    def test_v26_chamber_aging_owner_harvester_and_3touch_followup(self) -> None:
+        from acquisitions import chambers, pursuer, store as acq_store
+        from sequencer.mailer import SendResult
+        from webui.app import app
+
+        # 1. Aging / retiring-owner signal detector
+        sig_old = chambers.detect_aging_owner_signals(
+            "Welcome to Manistee Harbor Marine — Family-owned since 1984. Over 40 years serving northern Michigan. Owner retiring soon.",
+            current_year=2026,
+        )
+        self.assertTrue(sig_old["is_aging_owner"])
+        self.assertEqual(sig_old["founded_year"], 1984)
+        self.assertGreaterEqual(sig_old["years_in_business"], 40)
+        self.assertGreaterEqual(sig_old["score_boost"], 12)
+        self.assertTrue(any("EST. 1984" in s for s in sig_old["signals"]))
+
+        # 2. Chamber directory HTML extraction + website enrichment + API route
+        chamber_html = """
+        <div class="gz-list-card">
+          <h3 class="gz-card-title">Manistee Harbor Marine</h3>
+          <a href="https://manisteeharbormarine.example">Website</a>
+          <a href="mailto:owner@manisteeharbormarine.example">Email</a>
+          <p>Family-owned boat repair serving Manistee since 1984.</p>
+        </div>
+        <div class="gz-list-card">
+          <h3 class="gz-card-title">Join the Chamber</h3>
+          <a href="https://www.manisteechamber.com/join">Join</a>
+        </div>
+        """
+        members = chambers.extract_chamber_members(
+            chamber_html, "https://www.manisteechamber.com/list/", default_region="Manistee, MI"
+        )
+        self.assertEqual(len(members), 1)
+        self.assertEqual(members[0]["name"], "Manistee Harbor Marine")
+        self.assertEqual(members[0]["email"], "owner@manisteeharbormarine.example")
+
+        mock_ch_resp = MagicMock(status_code=200, text=chamber_html)
+        mock_site_resp = MagicMock(
+            status_code=200,
+            text="<html><title>Manistee Harbor Marine</title><body>Family-owned since 1984. Contact owner@manisteeharbormarine.example or 231-555-0199.</body></html>",
+        )
+        def _fake_get(url, **kwargs):
+            if "manisteeharbormarine.example" in str(url):
+                return mock_site_resp
+            return mock_ch_resp
+
+        conn = acq_store.connect()
+        try:
+            with patch("httpx.Client.get", side_effect=_fake_get),                  patch.object(chambers, "DEFAULT_CHAMBERS", (("Manistee Area Chamber", "Manistee, MI", "https://www.manisteechamber.com/list/"),)):
+                res = chambers.scan_chambers(conn, max_per_chamber=5)
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["new"], 1)
+            self.assertEqual(res["aging_owners"], 1)
+
+            deals = acq_store.list_deals(conn, limit=10)
+            ch_deal = next((d for d in deals if "Manistee Harbor Marine" in d["title"]), None)
+            self.assertIsNotNone(ch_deal)
+            self.assertEqual(ch_deal["platform"], "off-market-direct")
+            self.assertGreaterEqual(int(ch_deal["financing_score"]), 92)
+            self.assertIn("EST. 1984", ch_deal["financing_signals"])
+
+            # 3. Governed 3-Touch Follow-Up Cadence (Day 4 & Day 10) + distinct templates + hard-stop on reply
+            os.environ["ACQ_FOLLOWUP_ENABLED"] = "1"
+            os.environ["ACQ_FOLLOWUP_DAY2"] = "4"
+            os.environ["ACQ_FOLLOWUP_DAY3"] = "10"
+
+            subj1, body1 = pursuer.compose_inquiry(ch_deal, step=1)
+            subj2, body2 = pursuer.compose_inquiry(ch_deal, step=2)
+            subj3, body3 = pursuer.compose_inquiry(ch_deal, step=3)
+            self.assertNotEqual(body1, body2)
+            self.assertNotEqual(body2, body3)
+            self.assertIn("Final brief note", body3)
+
+            sent_log = []
+            def _fake_send(to_addr, subject, body, dry_run=False, in_reply_to=None):
+                sent_log.append((to_addr, subject, body))
+                return SendResult(status="sent", message_id=f"<msg-{len(sent_log)}@tomey.local>")
+
+            with patch("sequencer.mailer.send_email", side_effect=_fake_send):
+                r1 = pursuer.pursue_due_deals(conn)
+                self.assertEqual(r1["sent"], 1)
+                # Force next_send_at into past to simulate Day 4 arriving -> Touch #2 fires
+                conn.execute("UPDATE acquisition_deals SET next_send_at = '2020-01-01T00:00:00' WHERE id = ?", (ch_deal["id"],))
+                conn.commit()
+                r2 = pursuer.pursue_due_deals(conn)
+                self.assertEqual(r2["sent"], 1)
+                self.assertIn("Re: Confidential Owner-to-Owner Inquiry", sent_log[-1][1])
+
+                # Simulate seller reply -> hard-stop! Touch #3 MUST NOT fire even if next_send_at is past due
+                conn.execute(
+                    "UPDATE acquisition_deals SET stage = 'replied_interested', next_send_at = '2020-01-01T00:00:00' WHERE id = ?",
+                    (ch_deal["id"],),
+                )
+                conn.commit()
+                r3 = pursuer.pursue_due_deals(conn)
+                self.assertEqual(r3["sent"], 0)
+        finally:
+            conn.close()
+
+        # 4. Verify UI & Chamber scan endpoint
+        client = app.test_client()
+        with patch("httpx.Client.get", side_effect=_fake_get),              patch.object(chambers, "DEFAULT_CHAMBERS", (("Manistee Area Chamber", "Manistee, MI", "https://www.manisteechamber.com/list/"),)):
+            r_ch = client.post("/api/acquisitions/chambers/scan", json={})
+        self.assertEqual(r_ch.status_code, 200)
+        self.assertTrue(r_ch.get_json()["ok"])
+
+        r_page = client.get("/acquisitions")
+        self.assertEqual(r_page.status_code, 200)
+        self.assertIn(b"Scan Local Chambers (Retiring Owners)", r_page.data)
+        self.assertIn(b"Governed 3-Touch Follow-Up Cadence", r_page.data)
+
+
 if __name__ == "__main__":
     unittest.main()

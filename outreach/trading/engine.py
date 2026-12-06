@@ -25,7 +25,7 @@ import httpx
 from config import SMTP
 from core.logbook import get_logger
 from sequencer import mailer
-from trading import broker, intelligence, market_data, screener, store as trading_store
+from trading import broker, intelligence, market_data, screener, store as trading_store, thesis
 
 log = get_logger(__name__)
 
@@ -102,12 +102,25 @@ def active_rules() -> dict[str, Any]:
         "daily_target_usd": _cfg_float("TRADING_DAILY_TARGET_USD", 100.0, 0.0, 10_000_000.0),
         "target_reset_base_usd": _cfg_float("TRADING_TARGET_RESET_BASE_USD", 1.0, 1.0, 100_000.0),
         "target_action": target_action,
+        "min_rr_ratio": _cfg_float("TRADING_MIN_RR_RATIO", 1.8, 0.5, 10.0),
+        "max_spread_pct": _cfg_float("TRADING_MAX_SPREAD_PCT", 0.60, 0.05, 5.0),
+        "time_stop_minutes": _cfg_int("TRADING_TIME_STOP_MINUTES", 25, 0, 240),
+        "rotate_enabled": _cfg_bool("TRADING_ROTATE_ENABLED", True),
+        "use_bracket_orders": _cfg_bool("TRADING_USE_BRACKET_ORDERS", True),
+        "respect_settled_cash": _cfg_bool("TRADING_RESPECT_SETTLED_CASH", True),
     }
 
 
 def compute_order_notional(account: dict[str, Any], rules: dict[str, Any]) -> float:
     """Calculate next trade dollar size: supports $1 fractional % compounding OR fixed dollar sizing."""
-    avail_cash = max(0.0, float(account.get("cash") or 0.0) - rules["min_cash_reserve_usd"])
+    cash_pool = float(account.get("cash") or 0.0)
+    if (
+        rules.get("respect_settled_cash", True)
+        and str(account.get("account_type") or "").lower() == "cash"
+        and account.get("settled_cash") is not None
+    ):
+        cash_pool = min(cash_pool, float(account.get("settled_cash") or 0.0))
+    avail_cash = max(0.0, cash_pool - rules["min_cash_reserve_usd"])
     bp = min(avail_cash, float(account.get("buying_power") or avail_cash))
     if bp < 1.0:
         return 0.0
@@ -369,6 +382,99 @@ def scan_watchlist(
     }
 
 
+def _hold_minutes(opened_at: str) -> float:
+    """Compute elapsed hold time in minutes from an ISO timestamp."""
+    if not opened_at:
+        return 0.0
+    try:
+        dt = datetime.fromisoformat(str(opened_at).replace("Z", "+00:00"))
+        now = datetime.now(dt.tzinfo) if dt.tzinfo else datetime.now()
+        return max(0.0, (now - dt).total_seconds() / 60.0)
+    except Exception:
+        return 0.0
+
+
+def _record_close_and_feedback(
+    conn,
+    *,
+    symbol: str,
+    side: str,
+    entry_price: float,
+    exit_price: float,
+    qty: float,
+    notional_usd: float,
+    realized_pl: float | None,
+    exit_reason: str,
+    info: dict[str, Any],
+    rules: dict[str, Any],
+    strategy_override: str | None = None,
+    opened_at_fallback: str = "",
+) -> None:
+    """Persist order audit row + closed-trade feedback metrics, then clear open peak/context."""
+    sym = trading_store.clean_symbol(symbol)
+    ctx = trading_store.get_position_context(conn, sym)
+    s = "short" if str(side or ctx.get("side") or "long").lower() == "short" else "long"
+    ep = float(entry_price or ctx.get("entry_price") or 0.0)
+    xp = float(info.get("fill_price") or exit_price or ep)
+    q = float(info.get("qty") or qty or 0.0)
+    if realized_pl is not None:
+        pnl_usd = float(realized_pl)
+    elif info.get("realized_pl") is not None:
+        pnl_usd = float(info["realized_pl"])
+    elif ep > 0 and q > 0:
+        pnl_usd = (ep - xp) * q if s == "short" else (xp - ep) * q
+    else:
+        pnl_usd = 0.0
+    cost = ep * q if ep > 0 and q > 0 else 0.0
+    if cost > 0:
+        pnl_pct = (pnl_usd / cost) * 100.0
+    elif ep > 0:
+        pnl_pct = (((ep - xp) / ep) if s == "short" else ((xp - ep) / ep)) * 100.0
+    else:
+        pnl_pct = 0.0
+
+    stop_px = float(ctx.get("stop_price") or 0.0)
+    if ep > 0 and stop_px > 0 and abs(ep - stop_px) / ep >= 0.002:
+        risk_pct = (abs(ep - stop_px) / ep) * 100.0
+    else:
+        risk_pct = max(0.5, abs(float(rules.get("stop_loss_pct") or 2.5)))
+    r_mult = round(pnl_pct / max(0.25, risk_pct), 2)
+    hold_m = _hold_minutes(str(ctx.get("opened_at") or opened_at_fallback or ""))
+
+    trading_store.record_closed_trade(
+        conn,
+        mode=rules["mode"],
+        symbol=sym,
+        side=s,
+        setup_tag=str(ctx.get("setup_tag") or strategy_override or rules["strategy"]),
+        sector=str(ctx.get("sector") or ""),
+        session_bucket=str(ctx.get("session_bucket") or thesis.current_session_bucket()),
+        entry_price=ep,
+        exit_price=xp,
+        qty=q,
+        pnl_usd=pnl_usd,
+        pnl_pct=pnl_pct,
+        r_multiple=r_mult,
+        hold_minutes=hold_m,
+        exit_reason=exit_reason,
+        thesis_text=str(ctx.get("thesis_text") or ""),
+    )
+    trading_store.clear_position_peak(conn, sym)
+    trading_store.record_order(
+        conn,
+        symbol=sym,
+        side="close",
+        mode=rules["mode"],
+        strategy=strategy_override or rules["strategy"],
+        notional_usd=info.get("notional_usd", notional_usd),
+        qty=q,
+        fill_price=xp,
+        status=info.get("status", "filled"),
+        broker_order_id=info.get("broker_order_id", ""),
+        reason=exit_reason,
+    )
+
+
 def execute_manual_order(conn, symbol: str, side: str, *, notional_usd: float | None = None) -> dict[str, Any]:
     """Execute one explicit user-triggered BUY (Long), SHORT, or SELL/CLOSE order."""
     rules = active_rules()
@@ -413,6 +519,11 @@ def execute_manual_order(conn, symbol: str, side: str, *, notional_usd: float | 
         if not ok_ord:
             return {"ok": False, "error": info.get("error", "Order rejected")}
         trading_store.update_position_peak(conn, sym, entry_side, info["fill_price"])
+        trading_store.save_position_context(
+            conn, sym, side=entry_side, entry_price=info["fill_price"],
+            setup_tag="manual", session_bucket=thesis.current_session_bucket(),
+            thesis_text=f"Manual {entry_side.upper()} {sym} @ ${info['fill_price']:,.2f}",
+        )
         trading_store.record_order(
             conn, symbol=sym, side=side_clean, mode=rules["mode"], strategy="manual",
             notional_usd=info["notional_usd"], qty=info["qty"], fill_price=info["fill_price"],
@@ -426,15 +537,24 @@ def execute_manual_order(conn, symbol: str, side: str, *, notional_usd: float | 
         }
 
     # CLOSE / SELL full position (works for both LONG and SHORT)
+    existing_pos = next((p for p in positions if p["symbol"] == sym), {})
     ok_cls, info = broker.close_position(conn, sym, ref_price=ref_price, mode=rules["mode"])
     if not ok_cls:
         return {"ok": False, "error": info.get("error", "Could not close position")}
-    trading_store.clear_position_peak(conn, sym)
-    trading_store.record_order(
-        conn, symbol=sym, side="close", mode=rules["mode"], strategy="manual",
-        notional_usd=info.get("notional_usd", 0.0), qty=info.get("qty", 0.0), fill_price=info.get("fill_price", ref_price),
-        status=info.get("status", "filled"), broker_order_id=info.get("broker_order_id", ""),
-        reason="Manual position close from El Grande Stock Trader",
+    _record_close_and_feedback(
+        conn,
+        symbol=sym,
+        side=str(existing_pos.get("side") or info.get("closed_side") or "long"),
+        entry_price=float(existing_pos.get("avg_entry_price") or ref_price),
+        exit_price=float(info.get("fill_price") or ref_price),
+        qty=float(existing_pos.get("qty") or info.get("qty") or 0.0),
+        notional_usd=float(info.get("notional_usd") or 0.0),
+        realized_pl=info.get("realized_pl"),
+        exit_reason="Manual position close from El Grande Stock Trader",
+        info=info,
+        rules=rules,
+        strategy_override="manual",
+        opened_at_fallback=str(existing_pos.get("opened_at") or ""),
     )
     return {"ok": True, "order": info, "message": f"CLOSED {sym} in {rules['mode'].upper()} mode."}
 
@@ -478,13 +598,19 @@ def execute_profit_sweep(
         cur_px = float(pos.get("current_price") or pos.get("avg_entry_price") or 0.0)
         ok_c, info = broker.close_position(conn, sym, ref_price=cur_px, mode=mode)
         if ok_c:
-            trading_store.clear_position_peak(conn, sym)
-            trading_store.record_order(
-                conn, symbol=sym, side="close", mode=mode, strategy=rules["strategy"],
-                notional_usd=info.get("notional_usd", 0.0), qty=info.get("qty", 0.0),
-                fill_price=info.get("fill_price", cur_px), status=info.get("status", "filled"),
-                broker_order_id=info.get("broker_order_id", ""),
-                reason=reason or f"Target ${target:,.2f} Hit — Flatten & Profit Sweep",
+            _record_close_and_feedback(
+                conn,
+                symbol=sym,
+                side=pos_side,
+                entry_price=float(pos.get("avg_entry_price") or cur_px),
+                exit_price=float(info.get("fill_price") or cur_px),
+                qty=float(pos.get("qty") or info.get("qty") or 0.0),
+                notional_usd=float(info.get("notional_usd") or 0.0),
+                realized_pl=info.get("realized_pl"),
+                exit_reason=reason or f"Target ${target:,.2f} Hit — Flatten & Profit Sweep",
+                info=info,
+                rules=rules,
+                opened_at_fallback=str(pos.get("opened_at") or ""),
             )
             closed.append(f"CLOSE {pos_side.upper()} {sym}")
 
@@ -618,7 +744,10 @@ def run_tick(conn=None, *, force: bool = False, ignore_market_hours: bool = Fals
         # 2. End-of-Day flat check for intraday strategies (no overnight gap risk!)
         near_close = (not ignore_market_hours) and rules["is_short_term"] and rules["flatten_eod"] and broker.is_near_market_close()
 
-        # 3. Protect capital FIRST: Trailing Stop-Loss, Hard Stop-Loss, Take-Profit, Signal Flip, or EOD Flat
+        macro_state = trading_store.load_macro_state(conn) if rules["use_live_intel"] else {}
+        vol_mult = float(macro_state.get("vol_stop_mult") or 1.0)
+
+        # 3. Protect capital FIRST: Trailing Stop-Loss, Hard Stop-Loss, Take-Profit, Time-Stop, Signal Flip, or EOD Flat
         for pos in list(positions):
             sym = pos["symbol"]
             pos_side = str(pos.get("side") or "long").lower()
@@ -626,10 +755,10 @@ def run_tick(conn=None, *, force: bool = False, ignore_market_hours: bool = Fals
             cur_price = float(pos.get("current_price") or (wl_map.get(sym) or {}).get("last_price") or 0.0)
             entry_price = float(pos.get("avg_entry_price") or cur_price)
             peak_price = trading_store.update_position_peak(conn, sym, pos_side, cur_price)
+            pos_ctx = trading_store.get_position_context(conn, sym)
+            hold_m = _hold_minutes(str(pos_ctx.get("opened_at") or pos.get("opened_at") or ""))
             wl_sig = str((wl_map.get(sym) or {}).get("last_signal") or "HOLD")
 
-            macro_state = trading_store.load_macro_state(conn) if rules["use_live_intel"] else {}
-            vol_mult = float(macro_state.get("vol_stop_mult") or 1.0)
             eff_stop_loss = round(abs(rules["stop_loss_pct"]) * vol_mult, 2)
             trail_pct = round(abs(rules["trailing_stop_pct"]) * vol_mult, 2) if rules["trailing_stop_pct"] > 0 else 0.0
             trailing_hit = False
@@ -641,6 +770,13 @@ def run_tick(conn=None, *, force: bool = False, ignore_market_hours: bool = Fals
                     bounce = ((cur_price - peak_price) / peak_price) * 100.0
                     trailing_hit = bounce >= trail_pct
 
+            time_stop_hit = (
+                rules["is_short_term"]
+                and rules["time_stop_minutes"] > 0
+                and hold_m >= rules["time_stop_minutes"]
+                and plpc < 0.5
+            )
+
             exit_reason = ""
             if near_close:
                 exit_reason = "End-of-Day flat (closing intraday position before 4:00 PM ET bell)"
@@ -650,6 +786,8 @@ def run_tick(conn=None, *, force: bool = False, ignore_market_hours: bool = Fals
                 exit_reason = f"Take-Profit target hit ({plpc:+.2f}% >= +{rules['take_profit_pct']:.1f}%)"
             elif trailing_hit:
                 exit_reason = f"Trailing Stop locked profit (peak ${peak_price:.2f} -> ${cur_price:.2f}, P&L {plpc:+.2f}%)"
+            elif time_stop_hit:
+                exit_reason = f"Time-Stop ({hold_m:.0f}m >= {rules['time_stop_minutes']}m stagnant at {plpc:+.2f}% — freeing capital)"
             elif pos_side == "long" and wl_sig in ("SELL", "SHORT") and rules["strategy"] != "dividend_dca":
                 exit_reason = f"Signal flipped {wl_sig} on LONG position"
             elif pos_side == "short" and wl_sig == "BUY":
@@ -658,12 +796,19 @@ def run_tick(conn=None, *, force: bool = False, ignore_market_hours: bool = Fals
             if exit_reason:
                 ok_s, info = broker.close_position(conn, sym, ref_price=cur_price, mode=rules["mode"])
                 if ok_s:
-                    trading_store.clear_position_peak(conn, sym)
-                    trading_store.record_order(
-                        conn, symbol=sym, side="close", mode=rules["mode"], strategy=rules["strategy"],
-                        notional_usd=info.get("notional_usd", 0.0), qty=info.get("qty", 0.0),
-                        fill_price=info.get("fill_price", cur_price), status=info.get("status", "filled"),
-                        broker_order_id=info.get("broker_order_id", ""), reason=exit_reason,
+                    _record_close_and_feedback(
+                        conn,
+                        symbol=sym,
+                        side=pos_side,
+                        entry_price=entry_price,
+                        exit_price=cur_price,
+                        qty=float(pos.get("qty") or info.get("qty") or 0.0),
+                        notional_usd=float(info.get("notional_usd") or 0.0),
+                        realized_pl=info.get("realized_pl"),
+                        exit_reason=exit_reason,
+                        info=info,
+                        rules=rules,
+                        opened_at_fallback=str(pos.get("opened_at") or ""),
                     )
                     orders_placed.append(f"CLOSE {pos_side.upper()} {sym} ({exit_reason})")
 
@@ -672,7 +817,7 @@ def run_tick(conn=None, *, force: bool = False, ignore_market_hours: bool = Fals
         positions = broker.list_positions(conn, mode=rules["mode"])
         held_syms = {p["symbol"] for p in positions}
 
-        # 4. Evaluate NEW HIGH-CONVICTION ENTRIES (LONG & SHORT) unless near close or circuit breaker tripped
+        # 4. Evaluate NEW HIGH-CONVICTION ENTRIES (Mandatory Thesis Gate + Spread Filter + Capital Rotation + Brackets)
         if near_close:
             blocked_notes.append("Near 4:00 PM ET close — skipping new intraday entries.")
         elif float(account.get("day_pl_pct") or 0.0) <= -abs(rules["daily_loss_limit_pct"]):
@@ -680,6 +825,7 @@ def run_tick(conn=None, *, force: bool = False, ignore_market_hours: bool = Fals
             blocked_notes.append(msg)
             _notify_owner(f"[El Grande Trading] Circuit Breaker Halted ({rules['mode'].upper()})", msg, urgent=True)
         else:
+            session_bkt = thesis.current_session_bucket()
             # Watchlist is already sorted by BUY/SHORT + highest ABS(conviction) first!
             for item in trading_store.list_watchlist(conn, active_only=True):
                 sig = str(item.get("last_signal") or "HOLD").upper()
@@ -692,7 +838,88 @@ def run_tick(conn=None, *, force: bool = False, ignore_market_hours: bool = Fals
                 if price <= 0:
                     continue
                 entry_side = "short" if sig == "SHORT" else "long"
+
+                # Mandatory Pre-Trade Thesis, Live Spread Filter & Rolling Performance Feedback Gate
+                spread_pct = broker.fetch_live_spread_pct(sym, rules["mode"], price)
+                perf_fb = trading_store.performance_feedback(
+                    conn,
+                    mode=rules["mode"],
+                    setup_tag=rules["strategy"],
+                    sector=str(item.get("sector") or ""),
+                    session_bucket=session_bkt,
+                )
+                th = thesis.build_trade_thesis(
+                    sym,
+                    entry_side,
+                    price,
+                    item,
+                    rules,
+                    spread_pct=spread_pct,
+                    intel_score=int(item.get("intel_score") or 0),
+                    catalyst_summary=str(item.get("catalyst_summary") or ""),
+                    sector=str(item.get("sector") or ""),
+                    vol_stop_mult=vol_mult,
+                    perf_feedback=perf_fb,
+                    session_bucket=session_bkt,
+                )
+                if not th["approved"]:
+                    blocked_notes.append(f"{sym}: Thesis blocked — {th['block_reason']}")
+                    continue
+
+                # Active Capital Rotation: divest weakest stagnant position to fund a much stronger mover
                 notional = compute_order_notional(account, rules)
+                need_slot = (sym not in held_syms and len(positions) >= rules["max_positions"]) or (notional < 1.0)
+                cand_conv = abs(int(item.get("conviction") or 0))
+                if need_slot and rules["rotate_enabled"] and rules["is_short_term"] and cand_conv >= 80 and positions:
+                    best_drop: tuple[float, dict[str, Any], float] | None = None
+                    for p_open in positions:
+                        p_sym = p_open["symbol"]
+                        if p_sym == sym:
+                            continue
+                        p_plpc = float(p_open.get("unrealized_plpc") or 0.0)
+                        if not (-1.5 <= p_plpc <= 0.6):
+                            continue
+                        p_ctx = trading_store.get_position_context(conn, p_sym)
+                        p_hold = _hold_minutes(str(p_ctx.get("opened_at") or p_open.get("opened_at") or ""))
+                        if p_hold < 10.0:
+                            continue
+                        p_conv = abs(int(p_ctx.get("conviction") or (wl_map.get(p_sym) or {}).get("conviction") or 0))
+                        if cand_conv - p_conv < 25:
+                            continue
+                        score_weak = p_plpc - (p_hold * 0.02)
+                        if best_drop is None or score_weak < best_drop[0]:
+                            best_drop = (score_weak, p_open, p_hold)
+                    if best_drop is not None:
+                        _, drop_pos, drop_hold = best_drop
+                        drop_sym = drop_pos["symbol"]
+                        drop_side = str(drop_pos.get("side") or "long").lower()
+                        drop_px = float(drop_pos.get("current_price") or (wl_map.get(drop_sym) or {}).get("last_price") or drop_pos.get("avg_entry_price") or 0.0)
+                        rot_reason = (
+                            f"Capital Rotation -> {sig} {sym} (stalled {drop_hold:.0f}m at "
+                            f"{float(drop_pos.get('unrealized_plpc') or 0.0):+.2f}%, rotating into conv {cand_conv})"
+                        )
+                        ok_r, info_r = broker.close_position(conn, drop_sym, ref_price=drop_px, mode=rules["mode"])
+                        if ok_r:
+                            _record_close_and_feedback(
+                                conn,
+                                symbol=drop_sym,
+                                side=drop_side,
+                                entry_price=float(drop_pos.get("avg_entry_price") or drop_px),
+                                exit_price=drop_px,
+                                qty=float(drop_pos.get("qty") or info_r.get("qty") or 0.0),
+                                notional_usd=float(info_r.get("notional_usd") or 0.0),
+                                realized_pl=info_r.get("realized_pl"),
+                                exit_reason=rot_reason,
+                                info=info_r,
+                                rules=rules,
+                                opened_at_fallback=str(drop_pos.get("opened_at") or ""),
+                            )
+                            orders_placed.append(f"ROTATE OUT {drop_side.upper()} {drop_sym} -> {sym}")
+                            account = broker.get_account(conn, mode=rules["mode"])
+                            positions = broker.list_positions(conn, mode=rules["mode"])
+                            held_syms = {p["symbol"] for p in positions}
+                            notional = compute_order_notional(account, rules)
+
                 if notional < 1.0:
                     blocked_notes.append(f"{sym}: Available compounding size under $1.00.")
                     break
@@ -704,18 +931,43 @@ def run_tick(conn=None, *, force: bool = False, ignore_market_hours: bool = Fals
                     blocked_notes.append(f"{sym}: {reason}")
                     continue
                 if entry_side == "short":
-                    ok_e, info = broker.submit_short_entry(conn, sym, notional, ref_price=price, mode=rules["mode"])
+                    ok_e, info = broker.submit_short_entry(
+                        conn, sym, notional, ref_price=price, mode=rules["mode"],
+                        take_profit_price=th["target_price"], stop_loss_price=th["stop_price"],
+                        use_bracket=rules["use_bracket_orders"],
+                    )
                 else:
-                    ok_e, info = broker.submit_notional_buy(conn, sym, notional, ref_price=price, mode=rules["mode"])
+                    ok_e, info = broker.submit_notional_buy(
+                        conn, sym, notional, ref_price=price, mode=rules["mode"],
+                        take_profit_price=th["target_price"], stop_loss_price=th["stop_price"],
+                        use_bracket=rules["use_bracket_orders"],
+                    )
                 if ok_e:
                     trading_store.update_position_peak(conn, sym, entry_side, info["fill_price"])
+                    trading_store.save_position_context(
+                        conn,
+                        sym,
+                        side=entry_side,
+                        entry_price=info["fill_price"],
+                        setup_tag=rules["strategy"],
+                        sector=str(item.get("sector") or ""),
+                        session_bucket=session_bkt,
+                        target_price=th["target_price"],
+                        stop_price=th["stop_price"],
+                        est_minutes=th["est_minutes"],
+                        conviction=th["conviction"],
+                        thesis_text=th["thesis_text"],
+                    )
                     trading_store.record_order(
                         conn, symbol=sym, side=sig.lower(), mode=rules["mode"], strategy=rules["strategy"],
                         notional_usd=info["notional_usd"], qty=info["qty"], fill_price=info["fill_price"],
                         status=info["status"], broker_order_id=info.get("broker_order_id", ""),
-                        reason=f"Auto {sig} ({rules['strategy']}): {item.get('signal_reason', '')}",
+                        reason=th["thesis_text"],
                     )
-                    orders_placed.append(f"{sig} {sym} ${info['notional_usd']:,.2f} @ ${info['fill_price']:,.2f}")
+                    bracket_tag = " [BRACKET]" if info.get("order_class") == "bracket" else ""
+                    orders_placed.append(
+                        f"{sig} {sym} ${info['notional_usd']:,.2f} @ ${info['fill_price']:,.2f}{bracket_tag} | {th['thesis_text']}"
+                    )
                     account = broker.get_account(conn, mode=rules["mode"])
                     positions = broker.list_positions(conn, mode=rules["mode"])
                     held_syms = {p["symbol"] for p in positions}
@@ -804,4 +1056,7 @@ def companion_snapshot(conn) -> dict[str, Any]:
         "target_hit_today": trading_store.target_hit_today(conn, mode=rules["mode"]),
         "macro_regime": trading_store.load_macro_state(conn).get("regime", "BALANCED"),
         "vix": trading_store.load_macro_state(conn).get("vix", 16.0),
+        "win_rate_pct": trading_store.performance_summary(conn, mode=rules["mode"]).get("win_rate_pct", 0.0),
+        "avg_r": trading_store.performance_summary(conn, mode=rules["mode"]).get("avg_r", 0.0),
+        "closed_trades_count": trading_store.performance_summary(conn, mode=rules["mode"]).get("total_trades", 0),
     }
