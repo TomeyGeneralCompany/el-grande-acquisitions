@@ -36,25 +36,24 @@ _CMD_CSS = """
 
 
 def _save_desk_settings(updates: dict[str, str]) -> None:
-    import office_settings  # type: ignore
-
-    office_settings.save_settings(updates)
+    try:
+        import office_settings  # type: ignore
+        office_settings.save(updates)
+    except ImportError:
+        pass
     for k, v in updates.items():
         os.environ[k] = str(v)
 
 
 def _cfg(key: str, default: str = "") -> str:
-    val = os.environ.get(key)
-    if val is not None and str(val).strip() != "":
-        return str(val).strip()
     try:
         import office_settings  # type: ignore
-        saved = office_settings.load_settings()
-        if saved.get(key):
+        saved = office_settings.existing()
+        if key in saved and str(saved.get(key) or "").strip() != "":
             return str(saved[key]).strip()
     except Exception:
         pass
-    return default
+    return str(os.environ.get(key, default) or default).strip()
 
 
 def _ensure_linux_timer_enabled() -> None:
