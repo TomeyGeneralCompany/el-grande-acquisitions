@@ -149,7 +149,8 @@ class TradingTestCase(unittest.TestCase):
             trading_store.sim_reset(conn, 25000.0)
             self.assertEqual(broker.get_account(conn, mode="sim")["equity"], 25000.0)
 
-            # Buy SPY in simulator & test Stop-Loss auto-exit during autopilot tick
+            # Buy SPY in simulator & ensure AAPL is on watchlist for legacy momentum BUY test
+            trading_store.upsert_watchlist_symbol(conn, "AAPL", "Apple Inc.")
             trading_store.sim_buy(conn, "SPY", 500.0, 500.0)  # 1 share @ $500
             uptrend_aapl = [100.0 + i * 0.5 for i in range(45)] + [122.0, 121.0, 122.5, 121.8, 123.0, 122.2, 123.5, 122.8, 124.0, 123.4]
             dropped_spy = [500.0] * 50 + [460.0]

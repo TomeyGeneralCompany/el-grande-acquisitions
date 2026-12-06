@@ -392,8 +392,8 @@ def _render_trading_page() -> str:
         + EL_GRANDE_CSS + extra_css + "</head><body>"
         + shell_open(
             active="trading",
-            title="Stock Trader — Short-Term 2-Way Scalper & Long-Term Engine",
-            subtitle="Automated 5-min intraday LONG & SHORT momentum/breakout/VWAP trading across live market movers, ADRs, and leveraged/inverse ETFs — plus long-term daily strategies.",
+            heading="Stock Trader — Short-Term 2-Way Scalper & Long-Term Engine",
+            subtitle_html="Automated 5-min intraday LONG &amp; SHORT momentum/breakout/VWAP trading across live market movers, ADRs, and leveraged/inverse ETFs — plus long-term daily strategies.",
         )
         + f"""
 {err_banner}
