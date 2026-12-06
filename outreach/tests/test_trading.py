@@ -473,6 +473,9 @@ class TradingTestCase(unittest.TestCase):
             def _fake_bars(sym, interval="5m", client=None):
                 return (bars_105, "yahoo_5m") if sym == "STNG" else (bars_spy, "yahoo_5m")
 
+            os.environ["SMTP_EMAIL"] = "owner@tomeygeneral.example"
+            os.environ["SMTP_APP_PASSWORD"] = "app-pass-1234"
+            os.environ["ACQ_ALERT_EMAIL"] = "owner@tomeygeneral.example"
             os.environ["TRADING_AUTOPILOT_ENABLED"] = "1"
             with patch("trading.market_data.fetch_intraday_bars", side_effect=_fake_bars), \
                  patch("sequencer.mailer.send_email", return_value=SendResult(status="sent")) as m_mail:
