@@ -30,6 +30,7 @@ from trading import broker, market_data, screener, store as trading_store
 log = get_logger(__name__)
 
 ALL_STRATEGIES = (
+    "hayek_price_discovery",
     "intraday_scalp_both",
     "orb_breakout",
     "vwap_reversion",
@@ -67,12 +68,15 @@ def _cfg_bool(key: str, default: bool) -> bool:
 
 
 def active_rules() -> dict[str, Any]:
-    strategy = os.environ.get("TRADING_STRATEGY", "intraday_scalp_both").strip().lower()
+    strategy = os.environ.get("TRADING_STRATEGY", "hayek_price_discovery").strip().lower()
     if strategy not in ALL_STRATEGIES:
-        strategy = "intraday_scalp_both"
+        strategy = "hayek_price_discovery"
     sizing_mode = os.environ.get("TRADING_SIZING_MODE", "pct_equity").strip().lower()
     if sizing_mode not in ("pct_equity", "fixed_usd"):
         sizing_mode = "pct_equity"
+    target_action = os.environ.get("TRADING_TARGET_ACTION", "flatten_sweep_pause").strip().lower()
+    if target_action not in ("flatten_sweep_pause", "flatten_sweep_continue"):
+        target_action = "flatten_sweep_pause"
     return {
         "mode": broker.active_mode(),
         "enabled": _cfg_bool("TRADING_AUTOPILOT_ENABLED", False),
@@ -94,6 +98,9 @@ def active_rules() -> dict[str, Any]:
         "flatten_eod": _cfg_bool("TRADING_FLATTEN_EOD", True),
         "pdt_guard": _cfg_bool("TRADING_PDT_GUARD", False),
         "poll_seconds": _cfg_int("TRADING_POLL_SECONDS", 60, 15, 900),
+        "daily_target_usd": _cfg_float("TRADING_DAILY_TARGET_USD", 100.0, 0.0, 10_000_000.0),
+        "target_reset_base_usd": _cfg_float("TRADING_TARGET_RESET_BASE_USD", 1.0, 1.0, 100_000.0),
+        "target_action": target_action,
     }
 
 
@@ -245,15 +252,32 @@ def scan_watchlist(
                 trading_store.upsert_watchlist_symbol(conn, m["symbol"], m["label"], is_mover=True)
                 movers_added += 1
 
+        bench_short, bench_sess = 0.0, 0.0
+        cached_spy: tuple[list[dict[str, float]], str] | None = None
+        if strat == "hayek_price_discovery":
+            spy_bars, spy_src = market_data.fetch_intraday_bars("SPY", interval="5m", client=client)
+            if spy_bars:
+                bench_short, bench_sess = market_data.benchmark_returns(spy_bars)
+                cached_spy = (spy_bars, spy_src)
+
         watchlist = trading_store.list_watchlist(conn, active_only=True)
         for item in watchlist:
             sym = item["symbol"]
             if use_intraday:
-                bars, source = market_data.fetch_intraday_bars(sym, interval="5m", client=client)
+                if sym == "SPY" and cached_spy is not None:
+                    bars, source = cached_spy
+                else:
+                    bars, source = market_data.fetch_intraday_bars(sym, interval="5m", client=client)
                 if not bars:
                     errors += 1
                     continue
-                sig = market_data.evaluate_intraday_signal(bars, strategy=strat, allow_short=rules["allow_short"])
+                sig = market_data.evaluate_intraday_signal(
+                    bars,
+                    strategy=strat,
+                    allow_short=rules["allow_short"],
+                    bench_ret_short=bench_short if sym != "SPY" else 0.0,
+                    bench_ret_session=bench_sess if sym != "SPY" else 0.0,
+                )
             else:
                 closes, source = market_data.fetch_daily_closes(sym, client=client)
                 if not closes:
@@ -376,6 +400,114 @@ def execute_manual_order(conn, symbol: str, side: str, *, notional_usd: float | 
     return {"ok": True, "order": info, "message": f"CLOSED {sym} in {rules['mode'].upper()} mode."}
 
 
+def _should_trigger_target_sweep(account: dict[str, Any], rules: dict[str, Any]) -> bool:
+    """True when account started below daily_target_usd (e.g. $1 -> $100) and equity reached/exceeded target."""
+    target = float(rules.get("daily_target_usd") or 0.0)
+    if target <= 0.0:
+        return False
+    eq = float(account.get("equity") or 0.0)
+    if eq < target:
+        return False
+    day_start = float(account.get("last_equity") or account.get("starting_equity") or 0.0)
+    if day_start >= target:
+        return False
+    return True
+
+
+def execute_profit_sweep(
+    conn,
+    *,
+    reason: str = "",
+    manual: bool = False,
+) -> dict[str, Any]:
+    """Flatten all open positions to cash and sweep profits above base ($1) into the Profit Vault."""
+    rules = active_rules()
+    mode = rules["mode"]
+    base = float(rules["target_reset_base_usd"])
+    target = float(rules["daily_target_usd"])
+    action = rules["target_action"]
+
+    account = broker.get_account(conn, mode=mode)
+    if not account.get("connected"):
+        return {"ok": False, "error": account.get("error") or "Brokerage not connected."}
+
+    positions = broker.list_positions(conn, mode=mode)
+    closed: list[str] = []
+    for pos in list(positions):
+        sym = pos["symbol"]
+        pos_side = str(pos.get("side") or "long").lower()
+        cur_px = float(pos.get("current_price") or pos.get("avg_entry_price") or 0.0)
+        ok_c, info = broker.close_position(conn, sym, ref_price=cur_px, mode=mode)
+        if ok_c:
+            trading_store.clear_position_peak(conn, sym)
+            trading_store.record_order(
+                conn, symbol=sym, side="close", mode=mode, strategy=rules["strategy"],
+                notional_usd=info.get("notional_usd", 0.0), qty=info.get("qty", 0.0),
+                fill_price=info.get("fill_price", cur_px), status=info.get("status", "filled"),
+                broker_order_id=info.get("broker_order_id", ""),
+                reason=reason or f"Target ${target:,.2f} Hit — Flatten & Profit Sweep",
+            )
+            closed.append(f"CLOSE {pos_side.upper()} {sym}")
+
+    account = broker.get_account(conn, mode=mode)
+    eq_before = float(account.get("equity") or 0.0)
+    swept = round(max(0.0, eq_before - base), 2)
+    note_extra = ""
+    status = "swept"
+
+    if mode == "sim":
+        swept = trading_store.sim_withdraw_to_base(conn, retain_base_usd=base)
+        note_extra = f"Withdrew ${swept:,.2f} to Vault; simulator cash reset to ${base:,.2f}."
+    else:
+        new_floor = max(float(rules["min_cash_reserve_usd"]), swept)
+        os.environ["TRADING_MIN_CASH_RESERVE_USD"] = f"{new_floor:.2f}"
+        status = "locked_for_withdrawal"
+        note_extra = (
+            f"Flattened to cash & locked ${new_floor:,.2f} protected cash reserve floor. "
+            "Withdraw via https://app.alpaca.markets/live/dashboard/banking"
+        )
+
+    sweep_reason = reason or (
+        f"Manual profit sweep (${eq_before:,.2f} -> keep ${base:,.2f})"
+        if manual else
+        f"Daily Target ${target:,.2f} HIT (${eq_before:,.2f} >= ${target:,.2f})"
+    )
+    trading_store.record_profit_sweep(
+        conn,
+        mode=mode,
+        equity_before=eq_before,
+        swept_usd=swept,
+        retained_base_usd=base,
+        target_usd=target,
+        action="manual_sweep" if manual else action,
+        status=status,
+        note=f"{sweep_reason}. {note_extra}",
+    )
+    vault_tot = trading_store.total_swept_profit(conn, mode=mode)
+    _notify_owner(
+        f"[El Grande Trading] TARGET HIT — ${swept:,.2f} Profit Swept ({mode.upper()})",
+        f"TOMEY GENERAL COMPANY — DAILY TARGET PROFIT SWEEP\n\n"
+        f"{sweep_reason}\n"
+        f"Positions Flattened: {len(closed)}\n"
+        f"Equity Before Sweep: ${eq_before:,.2f}\n"
+        f"Profit Swept / Locked: ${swept:,.2f}\n"
+        f"Base Retained In Play: ${base:,.2f}\n"
+        f"Cumulative Vault Total ({mode.upper()}): ${vault_tot:,.2f}\n\n"
+        f"{note_extra}",
+        urgent=True,
+    )
+    return {
+        "ok": True,
+        "swept_usd": swept,
+        "equity_before": eq_before,
+        "retained_base_usd": base,
+        "closed_positions": closed,
+        "vault_total_usd": vault_tot,
+        "action": action,
+        "message": f"TARGET HIT! Flattened {len(closed)} position(s), swept ${swept:,.2f} into Profit Vault (kept ${base:,.2f}).",
+    }
+
+
 def run_tick(conn=None, *, force: bool = False, ignore_market_hours: bool = False) -> dict[str, Any]:
     """Run one high-velocity 2-way guarded trading cycle (1-min intraday or 15-min swing)."""
     rules = active_rules()
@@ -404,6 +536,40 @@ def run_tick(conn=None, *, force: bool = False, ignore_market_hours: bool = Fals
         account = broker.get_account(conn, mode=rules["mode"])
         if not account.get("connected"):
             return {"ok": True, "ran": True, "error": account.get("error"), "scan": scan_res, "orders": 0, "blocked": 0}
+
+        if (
+            rules["daily_target_usd"] > 0
+            and rules["target_action"] == "flatten_sweep_pause"
+            and trading_store.target_hit_today(conn, mode=rules["mode"])
+        ):
+            trading_store.record_run(
+                conn, kind="autopilot", mode=rules["mode"], scanned_count=scan_res["scanned"],
+                outcome="target_locked", detail=f"Daily target ${rules['daily_target_usd']:,.2f} already swept today — staying flat.",
+                started_at=started, ended_at=datetime.now().isoformat(timespec="seconds"),
+            )
+            return {
+                "ok": True, "ran": True, "market_open": True, "target_locked": True,
+                "mode": rules["mode"], "strategy": rules["strategy"], "scan": scan_res,
+                "orders": 0, "blocked": 0, "order_list": [], "blocked_list": [],
+            }
+
+        if _should_trigger_target_sweep(account, rules):
+            sw = execute_profit_sweep(conn)
+            sw_orders = list(sw.get("closed_positions") or []) + [f"SWEEP ${sw.get('swept_usd', 0.0):,.2f} -> Vault"]
+            trading_store.record_run(
+                conn, kind="target_sweep", mode=rules["mode"], scanned_count=scan_res["scanned"],
+                orders_count=len(sw_orders), blocked_count=0, outcome="target_hit",
+                detail=sw.get("message", "Daily target swept")[:300],
+                started_at=started, ended_at=datetime.now().isoformat(timespec="seconds"),
+            )
+            if rules["target_action"] == "flatten_sweep_pause":
+                return {
+                    "ok": True, "ran": True, "market_open": True, "target_hit": True,
+                    "sweep": sw, "mode": rules["mode"], "strategy": rules["strategy"],
+                    "scan": scan_res, "orders": len(sw_orders), "blocked": 0,
+                    "order_list": sw_orders, "blocked_list": [],
+                }
+            account = broker.get_account(conn, mode=rules["mode"])
 
         positions = broker.list_positions(conn, mode=rules["mode"])
         wl_map = {w["symbol"]: w for w in trading_store.list_watchlist(conn)}
@@ -592,4 +758,7 @@ def companion_snapshot(conn) -> dict[str, Any]:
         "day_pl_pct": acct.get("day_pl_pct", 0.0),
         "open_positions": len(positions),
         "orders_today": trading_store.orders_today_count(conn, mode=rules["mode"]),
+        "daily_target_usd": rules["daily_target_usd"],
+        "vault_total_usd": trading_store.total_swept_profit(conn, mode=rules["mode"]),
+        "target_hit_today": trading_store.target_hit_today(conn, mode=rules["mode"]),
     }

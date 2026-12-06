@@ -145,7 +145,7 @@ class TradingTestCase(unittest.TestCase):
             wl = trading_store.list_watchlist(conn)
             self.assertGreaterEqual(len(wl), 6)
             acct0 = broker.get_account(conn, mode="sim")
-            self.assertEqual(acct0["equity"], 100.0)
+            self.assertEqual(acct0["equity"], 1.0)
             trading_store.sim_reset(conn, 25000.0)
             self.assertEqual(broker.get_account(conn, mode="sim")["equity"], 25000.0)
 
@@ -398,6 +398,115 @@ class TradingTestCase(unittest.TestCase):
         self.assertIn(b"$1 Challenge", r_html.data)
         self.assertIn(b"SHORT-TERM 5M", r_html.data)
         self.assertIn(b"Cover Short", r_html.data)
+
+
+    def test_v24_hayek_price_discovery_and_100_dollar_auto_sweep(self) -> None:
+        from sequencer.mailer import SendResult
+        from trading import broker, engine, market_data, store as trading_store
+        from webui.app import app
+
+        # 1. Verify Hayekian Price-Discovery model (real local dispersion vs macro drift & noise chop)
+        bull = [{"o": 100.0, "h": 100.2, "l": 99.8, "c": 100.0, "v": 100000.0} for _ in range(25)]
+        px = 100.0
+        for i in range(8):
+            px += 0.45
+            bull.append({"o": px - 0.35, "h": px + 0.05, "l": px - 0.40, "c": px, "v": 300000.0 if i >= 4 else 150000.0})
+        sig_l = market_data.evaluate_intraday_signal(
+            bull, strategy="hayek_price_discovery", allow_short=True, bench_ret_short=0.1, bench_ret_session=0.2
+        )
+        self.assertEqual(sig_l["signal"], "BUY")
+        self.assertGreaterEqual(sig_l["conviction"], 80)
+
+        # Strip out top-down macro drift when SPY rallied equally -> HOLD
+        sig_macro = market_data.evaluate_intraday_signal(
+            bull, strategy="hayek_price_discovery", allow_short=True, bench_ret_short=3.6, bench_ret_session=3.8
+        )
+        self.assertEqual(sig_macro["signal"], "HOLD")
+
+        # Strong downward local dispersion -> SHORT
+        bear = [{"o": 100.0, "h": 100.2, "l": 99.8, "c": 100.0, "v": 100000.0} for _ in range(25)]
+        px = 100.0
+        for i in range(8):
+            px -= 0.45
+            bear.append({"o": px + 0.35, "h": px + 0.40, "l": px - 0.05, "c": px, "v": 300000.0 if i >= 4 else 150000.0})
+        sig_s = market_data.evaluate_intraday_signal(
+            bear, strategy="hayek_price_discovery", allow_short=True, bench_ret_short=-0.1, bench_ret_session=-0.1
+        )
+        self.assertEqual(sig_s["signal"], "SHORT")
+        self.assertLessEqual(sig_s["conviction"], -80)
+
+        # Corrupted/noisy chop rejected -> HOLD
+        chop = [{"o": 100.0, "h": 101.0, "l": 99.0, "c": 100.0 + (0.6 if i % 2 == 0 else -0.6), "v": 150000.0} for i in range(30)]
+        sig_c = market_data.evaluate_intraday_signal(chop, strategy="hayek_price_discovery", allow_short=True)
+        self.assertEqual(sig_c["signal"], "HOLD")
+
+        # 2. Configure Hayek + $100 auto-flatten & profit sweep via /api/trading/settings
+        client = app.test_client()
+        r_set = client.post("/api/trading/settings", json={
+            "mode": "sim",
+            "strategy": "hayek_price_discovery",
+            "allow_short": "1",
+            "discover_movers": "0",
+            "sizing_mode": "pct_equity",
+            "position_size_pct": "50",
+            "max_order_usd": "500",
+            "min_cash_reserve_usd": "0",
+            "daily_target_usd": "100.0",
+            "target_reset_base_usd": "1.0",
+            "target_action": "flatten_sweep_pause",
+        })
+        self.assertEqual(r_set.status_code, 200)
+        self.assertTrue(r_set.get_json()["ok"])
+
+        # 3. $1.00 -> $105.00 triggers auto-flatten + $104.00 Profit Vault sweep + same-day lock!
+        conn = trading_store.connect()
+        try:
+            acct0 = broker.get_account(conn, mode="sim")
+            self.assertEqual(acct0["equity"], 1.0)
+            ok_b, _ = broker.submit_notional_buy(conn, "STNG", 1.0, ref_price=1.0, mode="sim")
+            self.assertTrue(ok_b)
+            trading_store.upsert_watchlist_symbol(conn, "STNG", "Scorpio Tankers")
+
+            bars_105 = [{"o": 105.0, "h": 105.5, "l": 104.5, "c": 105.0, "v": 200000.0} for _ in range(30)]
+            bars_spy = [{"o": 500.0, "h": 500.2, "l": 499.8, "c": 500.0, "v": 100000.0} for _ in range(30)]
+
+            def _fake_bars(sym, interval="5m", client=None):
+                return (bars_105, "yahoo_5m") if sym == "STNG" else (bars_spy, "yahoo_5m")
+
+            os.environ["TRADING_AUTOPILOT_ENABLED"] = "1"
+            with patch("trading.market_data.fetch_intraday_bars", side_effect=_fake_bars), \
+                 patch("sequencer.mailer.send_email", return_value=SendResult(status="sent")) as m_mail:
+                t1 = engine.run_tick(conn, force=True, ignore_market_hours=True)
+                self.assertTrue(t1.get("target_hit"))
+                self.assertAlmostEqual(t1["sweep"]["swept_usd"], 104.0, places=2)
+                self.assertEqual(len(broker.list_positions(conn, mode="sim")), 0)
+                self.assertAlmostEqual(broker.get_account(conn, mode="sim")["cash"], 1.0, places=2)
+                self.assertAlmostEqual(trading_store.total_swept_profit(conn, mode="sim"), 104.0, places=2)
+                self.assertEqual(m_mail.call_count, 1)
+
+                # Subsequent tick same day stays locked/flat
+                t2 = engine.run_tick(conn, force=True, ignore_market_hours=True)
+                self.assertTrue(t2.get("target_locked"))
+                self.assertEqual(t2["orders"], 0)
+        finally:
+            conn.close()
+
+        # 4. Verify UI & companion feed surface Hayek + Swept Profit Vault + manual /api/trading/sweep
+        r_html = client.get("/trading")
+        self.assertEqual(r_html.status_code, 200)
+        self.assertIn(b"Hayekian Price-Discovery", r_html.data)
+        self.assertIn(b"Swept Profit Vault", r_html.data)
+        self.assertIn(b"$104.00", r_html.data)
+
+        r_comp = client.get("/api/acquisitions/companion")
+        comp = r_comp.get_json()
+        self.assertTrue(comp["ok"])
+        self.assertAlmostEqual(comp["trading"]["vault_total_usd"], 104.0, places=2)
+        self.assertTrue(comp["trading"]["target_hit_today"])
+
+        r_sw = client.post("/api/trading/sweep")
+        self.assertEqual(r_sw.status_code, 200)
+        self.assertTrue(r_sw.get_json()["ok"])
 
 
 if __name__ == "__main__":

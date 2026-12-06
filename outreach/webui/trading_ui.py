@@ -45,11 +45,15 @@ _TRADING_KEYS = (
     "TRADING_FLATTEN_EOD",
     "TRADING_PDT_GUARD",
     "TRADING_POLL_SECONDS",
+    "TRADING_DAILY_TARGET_USD",
+    "TRADING_TARGET_RESET_BASE_USD",
+    "TRADING_TARGET_ACTION",
     "ALPACA_API_KEY",
     "ALPACA_API_SECRET",
 )
 
 _STRATEGY_LABELS = {
+    "hayek_price_discovery": "Hayekian Price-Discovery (Relative Dispersion + Order-Flow + Efficiency)",
     "intraday_scalp_both": "2-Way Intraday Scalp (VWAP + EMA 9/21 + MACD + RVOL)",
     "orb_breakout": "Opening Range Breakout (ORB 15m + RVOL + VWAP)",
     "vwap_reversion": "VWAP Stretch Snapback (±1.8σ + RSI 7)",
@@ -178,6 +182,9 @@ def _render_trading_page() -> str:
         orders = trading_store.list_orders(conn, limit=30)
         runs = trading_store.recent_runs(conn, limit=8)
         orders_today = trading_store.orders_today_count(conn, mode=mode)
+        sweeps = trading_store.list_profit_sweeps(conn, mode=mode, limit=15)
+        vault_total = trading_store.total_swept_profit(conn, mode=mode)
+        target_locked = trading_store.target_hit_today(conn, mode=mode)
     finally:
         conn.close()
 
@@ -208,6 +215,10 @@ def _render_trading_page() -> str:
         '<span id="tr-badge" style="padding:4px 11px;border-radius:6px;background:#0c7c59;color:#fff;font-weight:900;font-size:12px">TRADING AUTOPILOT ON</span>'
         if enabled else
         '<span id="tr-badge" style="padding:4px 11px;border-radius:6px;background:#c9031e;color:#fff;font-weight:900;font-size:12px">TRADING PAUSED</span>'
+    )
+    target_badge = (
+        '<span style="padding:4px 10px;border-radius:6px;background:#0c7c59;border:1px solid #7bf5c7;color:#fff;font-weight:900;font-size:12px">TARGET HIT &amp; SWEPT TODAY</span>'
+        if target_locked else ""
     )
 
     err_banner = ""
@@ -336,6 +347,20 @@ def _render_trading_page() -> str:
     if not run_rows:
         run_rows = "<tr><td colspan='4' class='muted'>No automated runs recorded yet.</td></tr>"
 
+    sweep_rows = ""
+    for sw in sweeps:
+        sweep_rows += (
+            f"<tr>"
+            f"<td style='font-size:12px'>{html.escape(str(sw['created_at'])[5:16])}</td>"
+            f"<td><strong style='color:#7bf5c7'>${float(sw['swept_usd']):,.2f}</strong></td>"
+            f"<td>${float(sw['equity_before']):,.2f} → keep ${float(sw['retained_base_usd']):,.2f}</td>"
+            f"<td style='font-size:12px'>{html.escape(str(sw['mode']).upper())} · {html.escape(str(sw['status']))}</td>"
+            f"<td style='font-size:12px'>{html.escape(str(sw.get('note') or ''))}</td>"
+            f"</tr>"
+        )
+    if not sweep_rows:
+        sweep_rows = "<tr><td colspan='5' class='muted'>No profit sweeps yet. When equity hits your $100+ target, positions auto-flatten and profits above $1 sweep here automatically.</td></tr>"
+
     def _sel(cond: bool) -> str:
         return " selected" if cond else ""
 
@@ -401,7 +426,7 @@ def _render_trading_page() -> str:
   <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px">
     <h2 style="margin:0">Autonomous Trading Control Deck</h2>
     <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
-      {mkt_badge} {mode_badge} {horizon_badge} {auto_badge}
+      {mkt_badge} {mode_badge} {horizon_badge} {auto_badge} {target_badge}
     </div>
   </div>
   <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:12px">
@@ -409,6 +434,7 @@ def _render_trading_page() -> str:
     <button type="button" onclick="toggleTrading(false)" style="background:#c9031e">KILL SWITCH — Pause Trading</button>
     <button type="button" onclick="runTrAction('/api/trading/scan','Scanning live market movers, ADRs & 5-min intraday signals…')" style="background:#1f2937">Scan Movers &amp; Signals Now</button>
     <button type="button" onclick="runTrAction('/api/trading/tick','Running one 2-way strategy execution cycle…')" style="background:#007a76">Run Strategy Cycle Now</button>
+    <button type="button" onclick="runTrAction('/api/trading/sweep','Flattening all positions &amp; sweeping profits above base to Vault…')" style="background:#b45309">Flatten &amp; Sweep Profits Now</button>
   </div>
   {sim_presets_html}
   <div id="tr-status" class="status-bar" style="margin-top:10px">
@@ -420,6 +446,7 @@ def _render_trading_page() -> str:
     <div class="tr-box"><span style="font-size:12px;opacity:.85">Day P&amp;L</span><strong style="color:{day_pl_col}">${day_pl:+,.2f} ({float(acct.get('day_pl_pct') or 0):+.2f}%)</strong></div>
     <div class="tr-box"><span style="font-size:12px;opacity:.85">Open Positions</span><strong>{len(positions)} / {rules['max_positions']}</strong><span style="font-size:11px;opacity:.8">{long_cnt} Long · {short_cnt} Short</span></div>
     <div class="tr-box"><span style="font-size:12px;opacity:.85">Orders Today</span><strong>{orders_today} / {rules['max_daily_orders']}</strong><span style="font-size:11px;opacity:.8">Next size: {_fmt_money(next_order_usd)}</span></div>
+    <div class="tr-box" style="border-color:#7bf5c7"><span style="font-size:12px;opacity:.85">Swept Profit Vault</span><strong style="color:#7bf5c7">{_fmt_money(vault_total)}</strong><span style="font-size:11px;opacity:.8">Target: {(_fmt_money(rules['daily_target_usd']) + ' auto-sweep') if rules['daily_target_usd'] > 0 else 'Disabled'}</span></div>
   </div>
 </div>
 
@@ -465,6 +492,7 @@ def _render_trading_page() -> str:
       <label>Strategy Engine
         <select name="strategy">
           <optgroup label="Short-Term Intraday (5-Min · 2-Way LONG &amp; SHORT)">
+            <option value="hayek_price_discovery"{_sel(rules['strategy'] == 'hayek_price_discovery')}>Hayekian Price-Discovery (Relative Dispersion + Order-Flow + Efficiency)</option>
             <option value="intraday_scalp_both"{_sel(rules['strategy'] == 'intraday_scalp_both')}>2-Way Intraday Scalp (VWAP + EMA 9/21 + MACD + RVOL)</option>
             <option value="orb_breakout"{_sel(rules['strategy'] == 'orb_breakout')}>Opening Range Breakout (ORB 15m + RVOL + VWAP)</option>
             <option value="vwap_reversion"{_sel(rules['strategy'] == 'vwap_reversion')}>VWAP Stretch Snapback (±1.8σ + RSI 7)</option>
@@ -542,6 +570,18 @@ def _render_trading_page() -> str:
           <option value="1"{_sel(bool(rules['pdt_guard']))}>On (Pause After 3 Day Trades in 5 Days under $25k)</option>
         </select>
       </label>
+      <label>Daily Profit Target / Auto-Withdraw ($ · 0=Off)
+        <input name="daily_target_usd" value="{rules['daily_target_usd']:.2f}">
+      </label>
+      <label>Base Bankroll Retained After Sweep ($ USD)
+        <input name="target_reset_base_usd" value="{rules['target_reset_base_usd']:.2f}">
+      </label>
+      <label>When Daily Target Hit
+        <select name="target_action">
+          <option value="flatten_sweep_pause"{_sel(rules['target_action'] == 'flatten_sweep_pause')}>Flatten All, Sweep Profit &amp; Pause Today</option>
+          <option value="flatten_sweep_continue"{_sel(rules['target_action'] == 'flatten_sweep_continue')}>Flatten All, Sweep Profit &amp; Keep Trading Base</option>
+        </select>
+      </label>
       <label>Alpaca API Key ID
         <input name="alpaca_api_key" type="password" autocomplete="off" placeholder="{html.escape(alpaca_hint)}">
       </label>
@@ -554,6 +594,16 @@ def _render_trading_page() -> str:
       <span id="tr-save-msg" class="muted"></span>
     </div>
   </form>
+</div>
+
+<div class="card">
+  <h2>Profit-Sweep Vault Ledger ($1 → $100 Withdrawals)</h2>
+  <div style="overflow-x:auto">
+    <table class="tr-table">
+      <thead><tr><th>Time</th><th>Swept Profit</th><th>Before → Retained Base</th><th>Mode / Status</th><th>Details</th></tr></thead>
+      <tbody>{sweep_rows}</tbody>
+    </table>
+  </div>
 </div>
 
 <div class="card">
@@ -722,13 +772,29 @@ def trading_tick_api():
         res = engine.run_tick(conn, force=True)
     finally:
         conn.close()
-    msg = (
-        f"Cycle complete ({res.get('mode', 'sim').upper()} · {res.get('strategy', '')}): "
-        f"{res.get('orders', 0)} order(s) placed, {res.get('blocked', 0)} guarded."
-        if res.get("market_open", True) else
-        "US equity market is currently closed — live quotes & signals refreshed, zero orders placed."
-    )
+    if res.get("target_hit"):
+        msg = (res.get("sweep") or {}).get("message") or "Daily target hit — positions flattened & profits swept!"
+    elif res.get("target_locked"):
+        msg = "Daily profit target already hit & swept today — staying flat so winnings are locked."
+    elif res.get("market_open", True):
+        msg = (
+            f"Cycle complete ({res.get('mode', 'sim').upper()} · {res.get('strategy', '')}): "
+            f"{res.get('orders', 0)} order(s) placed, {res.get('blocked', 0)} guarded."
+        )
+    else:
+        msg = "US equity market is currently closed — live quotes & signals refreshed, zero orders placed."
     return jsonify({"ok": True, **res, "message": msg})
+
+
+@bp.route("/api/trading/sweep", methods=["POST"])
+def trading_sweep_api():
+    _sync_trading_env()
+    conn = trading_store.connect()
+    try:
+        res = engine.execute_profit_sweep(conn, manual=True)
+    finally:
+        conn.close()
+    return jsonify(res), (200 if res.get("ok") else 400)
 
 
 @bp.route("/api/trading/order", methods=["POST"])
@@ -783,12 +849,15 @@ def trading_save_settings_api():
     mode = str(data.get("mode") or "sim").strip().lower()
     if mode not in ("sim", "paper", "live"):
         mode = "sim"
-    strategy = str(data.get("strategy") or "intraday_scalp_both").strip().lower()
+    strategy = str(data.get("strategy") or "hayek_price_discovery").strip().lower()
     if strategy not in engine.ALL_STRATEGIES:
-        strategy = "intraday_scalp_both"
+        strategy = "hayek_price_discovery"
     sizing_mode = str(data.get("sizing_mode") or "pct_equity").strip().lower()
     if sizing_mode not in ("pct_equity", "fixed_usd"):
         sizing_mode = "pct_equity"
+    target_action = str(data.get("target_action") or "flatten_sweep_pause").strip().lower()
+    if target_action not in ("flatten_sweep_pause", "flatten_sweep_continue"):
+        target_action = "flatten_sweep_pause"
 
     updates = {
         "TRADING_MODE": mode,
@@ -809,6 +878,9 @@ def trading_save_settings_api():
         "TRADING_FLATTEN_EOD": _safe_bool_str(data.get("flatten_eod"), True),
         "TRADING_PDT_GUARD": _safe_bool_str(data.get("pdt_guard"), False),
         "TRADING_POLL_SECONDS": _safe_int(data.get("poll_seconds"), 60, 15, 900),
+        "TRADING_DAILY_TARGET_USD": _safe_float(data.get("daily_target_usd"), 100.0, 0.0, 10_000_000.0),
+        "TRADING_TARGET_RESET_BASE_USD": _safe_float(data.get("target_reset_base_usd"), 1.0, 1.0, 100_000.0),
+        "TRADING_TARGET_ACTION": target_action,
     }
 
     for env_key, field in (("ALPACA_API_KEY", "alpaca_api_key"), ("ALPACA_API_SECRET", "alpaca_api_secret")):

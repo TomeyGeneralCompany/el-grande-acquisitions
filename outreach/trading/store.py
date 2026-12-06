@@ -71,11 +71,24 @@ CREATE TABLE IF NOT EXISTS trading_runs (
 
 CREATE TABLE IF NOT EXISTS trading_sim_state (
     id INTEGER PRIMARY KEY CHECK (id = 1),
-    cash REAL NOT NULL DEFAULT 100.0,
-    starting_equity REAL NOT NULL DEFAULT 100.0,
-    day_start_equity REAL NOT NULL DEFAULT 100.0,
+    cash REAL NOT NULL DEFAULT 1.0,
+    starting_equity REAL NOT NULL DEFAULT 1.0,
+    day_start_equity REAL NOT NULL DEFAULT 1.0,
     day_date TEXT NOT NULL DEFAULT '',
     updated_at TEXT NOT NULL DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS trading_profit_sweeps (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    mode TEXT NOT NULL DEFAULT 'sim',
+    equity_before REAL NOT NULL DEFAULT 0.0,
+    swept_usd REAL NOT NULL DEFAULT 0.0,
+    retained_base_usd REAL NOT NULL DEFAULT 1.0,
+    target_usd REAL NOT NULL DEFAULT 100.0,
+    action TEXT NOT NULL DEFAULT 'flatten_sweep_pause',
+    status TEXT NOT NULL DEFAULT 'swept',
+    note TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS trading_sim_positions (
@@ -142,7 +155,7 @@ def ensure_tables(conn: sqlite3.Connection) -> None:
     if not row:
         conn.execute(
             """INSERT INTO trading_sim_state (id, cash, starting_equity, day_start_equity, day_date, updated_at)
-               VALUES (1, 100.0, 100.0, 100.0, ?, ?)""",
+               VALUES (1, 1.0, 1.0, 1.0, ?, ?)""",
             (today, ts),
         )
     wl_count = conn.execute("SELECT COUNT(*) FROM trading_watchlist").fetchone()[0]
@@ -551,3 +564,98 @@ def sim_reset(conn: sqlite3.Connection, starting_cash: float = 100.0) -> None:
         (amt, amt, amt, ts[:10], ts),
     )
     conn.commit()
+
+
+# --- Daily Target ($100) Profit-Sweep Vault Helpers ---
+
+def record_profit_sweep(
+    conn: sqlite3.Connection,
+    *,
+    mode: str,
+    equity_before: float,
+    swept_usd: float,
+    retained_base_usd: float,
+    target_usd: float,
+    action: str = "flatten_sweep_pause",
+    status: str = "swept",
+    note: str = "",
+) -> int:
+    ensure_tables(conn)
+    cur = conn.execute(
+        """INSERT INTO trading_profit_sweeps
+           (mode, equity_before, swept_usd, retained_base_usd, target_usd, action, status, note, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+        (
+            str(mode or "sim"),
+            round(float(equity_before), 2),
+            round(max(0.0, float(swept_usd)), 2),
+            round(max(0.0, float(retained_base_usd)), 2),
+            round(max(0.0, float(target_usd)), 2),
+            str(action or "flatten_sweep_pause"),
+            str(status or "swept"),
+            str(note or "")[:300],
+            _now(),
+        ),
+    )
+    conn.commit()
+    return int(cur.lastrowid or 0)
+
+
+def list_profit_sweeps(
+    conn: sqlite3.Connection,
+    *,
+    mode: str | None = None,
+    limit: int = 20,
+) -> list[dict[str, Any]]:
+    ensure_tables(conn)
+    if mode:
+        rows = conn.execute(
+            "SELECT * FROM trading_profit_sweeps WHERE mode = ? ORDER BY id DESC LIMIT ?",
+            (mode, max(1, int(limit))),
+        ).fetchall()
+    else:
+        rows = conn.execute(
+            "SELECT * FROM trading_profit_sweeps ORDER BY id DESC LIMIT ?",
+            (max(1, int(limit)),),
+        ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def total_swept_profit(conn: sqlite3.Connection, *, mode: str | None = None) -> float:
+    ensure_tables(conn)
+    if mode:
+        row = conn.execute(
+            "SELECT COALESCE(SUM(swept_usd), 0.0) AS tot FROM trading_profit_sweeps WHERE mode = ?",
+            (mode,),
+        ).fetchone()
+    else:
+        row = conn.execute("SELECT COALESCE(SUM(swept_usd), 0.0) AS tot FROM trading_profit_sweeps").fetchone()
+    return round(float((row["tot"] if row else 0.0) or 0.0), 2)
+
+
+def target_hit_today(conn: sqlite3.Connection, *, mode: str) -> bool:
+    ensure_tables(conn)
+    today = _now()[:10]
+    row = conn.execute(
+        """SELECT COUNT(*) AS cnt FROM trading_profit_sweeps
+           WHERE mode = ? AND action = 'flatten_sweep_pause' AND substr(created_at, 1, 10) = ?""",
+        (str(mode or "sim"), today),
+    ).fetchone()
+    return bool(row and int(row["cnt"]) > 0)
+
+
+def sim_withdraw_to_base(conn: sqlite3.Connection, retain_base_usd: float = 1.0) -> float:
+    """Withdraw simulator cash above retain_base_usd into the Swept Profit Vault."""
+    ensure_tables(conn)
+    row = conn.execute("SELECT cash FROM trading_sim_state WHERE id = 1").fetchone()
+    cash = float(row["cash"]) if row else 0.0
+    base = max(1.0, float(retain_base_usd))
+    swept = round(max(0.0, cash - base), 2)
+    new_cash = round(min(cash, base), 2)
+    ts = _now()
+    conn.execute(
+        "UPDATE trading_sim_state SET cash = ?, starting_equity = ?, day_start_equity = ?, day_date = ?, updated_at = ? WHERE id = 1",
+        (new_cash, new_cash, new_cash, ts[:10], ts),
+    )
+    conn.commit()
+    return swept

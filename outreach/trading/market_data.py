@@ -24,7 +24,7 @@ _UA = (
     "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 )
 
-SHORT_TERM_STRATEGIES = frozenset({"intraday_scalp_both", "orb_breakout", "vwap_reversion"})
+SHORT_TERM_STRATEGIES = frozenset({"hayek_price_discovery", "intraday_scalp_both", "orb_breakout", "vwap_reversion"})
 LONG_TERM_STRATEGIES = frozenset({"momentum_sma", "mean_reversion_rsi", "dividend_dca"})
 
 
@@ -332,11 +332,87 @@ def atr_pct(bars: list[dict[str, float]], period: int = 14) -> float:
     return round((avg_tr / last_c) * 100.0, 2) if last_c > 0 else 0.0
 
 
+def price_efficiency_ratio(closes: list[float], period: int = 8) -> float:
+    """Hayekian signal-to-noise efficiency ratio (0.0 = pure noise/chop, 1.0 = clean price discovery)."""
+    if len(closes) < 3:
+        return 0.0
+    w = closes[-(period + 1):] if len(closes) > period else closes
+    net = abs(w[-1] - w[0])
+    path = sum(abs(w[i] - w[i - 1]) for i in range(1, len(w)))
+    if path <= 1e-9:
+        return 0.0
+    return round(min(1.0, net / path), 3)
+
+
+def order_flow_imbalance(bars: list[dict[str, float]], lookback: int = 6) -> float:
+    """Volume-weighted close-location order-flow pressure (-1.0 heavy selling .. +1.0 heavy buying)."""
+    if not bars:
+        return 0.0
+    recent = bars[-min(lookback, len(bars)):]
+    signed_vol = 0.0
+    tot_vol = 0.0
+    for b in recent:
+        h, l, c = float(b["h"]), float(b["l"]), float(b["c"])
+        v = max(float(b.get("v") or 1.0), 1.0)
+        rng = max(h - l, 1e-6)
+        clv = ((c - l) - (h - c)) / rng  # -1.0 at low .. +1.0 at high
+        signed_vol += clv * v
+        tot_vol += v
+    return round(max(-1.0, min(1.0, signed_vol / tot_vol)), 3) if tot_vol > 0 else 0.0
+
+
+def volume_acceleration(bars: list[dict[str, float]], fast: int = 3, slow: int = 18) -> float:
+    """Ratio of recent volume surge to prior baseline volume (fresh local knowledge entering book)."""
+    if len(bars) < fast + 3:
+        return 1.0
+    recent = [max(float(b.get("v") or 0.0), 0.0) for b in bars[-fast:]]
+    prior_slice = bars[-(fast + slow):-fast]
+    prior = [max(float(b.get("v") or 0.0), 0.0) for b in prior_slice]
+    avg_prior = (sum(prior) / len(prior)) if prior else 0.0
+    avg_recent = (sum(recent) / len(recent)) if recent else 0.0
+    if avg_prior <= 0:
+        return 1.0
+    return round(avg_recent / avg_prior, 2)
+
+
+def is_clean_price_discovery(bars: list[dict[str, float]], lookback: int = 6) -> bool:
+    """Reject corrupted single-candle spikes without multi-bar follow-through."""
+    if len(bars) < 4:
+        return True
+    recent = bars[-min(lookback, len(bars)):]
+    deltas = [abs(recent[i]["c"] - recent[i - 1]["c"]) for i in range(1, len(recent))]
+    total_abs = sum(deltas)
+    if total_abs <= 1e-9:
+        return False
+    max_single = max(deltas)
+    # Reject if a single bar accounts for >82% of all movement AND the latest bar reversed direction
+    net_dir = recent[-1]["c"] - recent[0]["c"]
+    last_bar_dir = recent[-1]["c"] - recent[-2]["c"]
+    if (max_single / total_abs) > 0.82 and (net_dir * last_bar_dir <= 0):
+        return False
+    return True
+
+
+def benchmark_returns(bars: list[dict[str, float]]) -> tuple[float, float]:
+    """Return (short_6bar_ret_pct, session_ret_pct) for market benchmark (e.g. SPY)."""
+    if len(bars) < 2:
+        return 0.0, 0.0
+    closes = [float(b["c"]) for b in bars]
+    last = closes[-1]
+    s_idx = max(0, len(closes) - min(7, len(closes)))
+    sess_idx = max(0, len(closes) - min(78, len(closes)))
+    short_ret = ((last - closes[s_idx]) / closes[s_idx] * 100.0) if closes[s_idx] > 0 else 0.0
+    sess_ret = ((last - closes[sess_idx]) / closes[sess_idx] * 100.0) if closes[sess_idx] > 0 else 0.0
+    return round(short_ret, 3), round(sess_ret, 3)
+
+
 def evaluate_intraday_signal(
     bars: list[dict[str, float]],
     *,
-    strategy: str = "intraday_scalp_both",
+    strategy: str = "hayek_price_discovery",
     allow_short: bool = True,
+    bench_ret_short: float = 0.0,
+    bench_ret_session: float = 0.0,
 ) -> dict[str, Any]:
     """Multi-factor 2-way intraday quant signal (LONG, SHORT, or HOLD) + Conviction Score (-100..+100)."""
     if not bars:
@@ -391,11 +467,93 @@ def evaluate_intraday_signal(
         score += 15 if score >= 0 else -15
     score = max(-100, min(100, score))
 
-    strat = str(strategy or "intraday_scalp_both").strip().lower()
+    strat = str(strategy or "hayek_price_discovery").strip().lower()
     signal = "HOLD"
     reason = f"VWAP ${vwap_val:.2f} (z={zscore:+.1f}) · RVOL {rvol:.1f}x · RSI7 {r7:.0f} · Score {score:+d}"
 
-    if strat == "orb_breakout":
+    if strat == "hayek_price_discovery":
+        # Friedrich Hayek Price-Discovery Model:
+        # Strips out top-down market/macro drift via benchmark-relative dispersion (alpha),
+        # filters noise via Efficiency Ratio, confirms genuine local knowledge via
+        # signed order-flow imbalance + volume acceleration, and rejects single-bar distortion.
+        short_idx = max(0, len(closes) - min(7, len(closes)))
+        ret_short = ((last - closes[short_idx]) / closes[short_idx] * 100.0) if closes[short_idx] > 0 else 0.0
+        alpha_short = round(ret_short - float(bench_ret_short or 0.0), 2)
+        alpha_session = round(chg - float(bench_ret_session or 0.0), 2)
+        eff = price_efficiency_ratio(closes, 8)
+        flow = order_flow_imbalance(bars, 6)
+        v_accel = volume_acceleration(bars, 3, 18)
+        clean_pd = is_clean_price_discovery(bars, 6)
+
+        h_score = 0
+        # 1. Benchmark-relative price dispersion (±30)
+        if alpha_short >= 0.70 or alpha_session >= 1.40:
+            h_score += 30
+        elif alpha_short >= 0.30:
+            h_score += 18
+        elif alpha_short <= -0.70 or alpha_session <= -1.40:
+            h_score -= 30
+        elif alpha_short <= -0.30:
+            h_score -= 18
+
+        # 2. Signal-to-noise price-discovery efficiency (±25)
+        if alpha_short > 0.15:
+            if eff >= 0.45:
+                h_score += 25
+            elif eff >= 0.30:
+                h_score += 12
+        elif alpha_short < -0.15:
+            if eff >= 0.45:
+                h_score -= 25
+            elif eff >= 0.30:
+                h_score -= 12
+
+        # 3. Signed order-flow volume imbalance (±25)
+        if flow >= 0.25:
+            h_score += 25
+        elif flow >= 0.12:
+            h_score += 12
+        elif flow <= -0.25:
+            h_score -= 25
+        elif flow <= -0.12:
+            h_score -= 12
+
+        # 4. Accelerating market participation + VWAP alignment (±20)
+        if last > vwap_val and v_accel >= 1.30:
+            h_score += 20
+        elif last > vwap_val or v_accel >= 1.50:
+            h_score += 10 if alpha_short >= 0 else 0
+        if last < vwap_val and v_accel >= 1.30:
+            h_score -= 20
+        elif last < vwap_val or v_accel >= 1.50:
+            h_score -= 10 if alpha_short <= 0 else 0
+
+        if not clean_pd:
+            h_score = int(h_score * 0.5)
+        score = max(-100, min(100, h_score))
+
+        if score >= 60 and eff >= 0.40 and flow >= 0.15 and alpha_short >= 0.35 and clean_pd:
+            signal = "BUY"
+            reason = (
+                f"HAYEK LONG (Score {score:+d}): α30m {alpha_short:+.2f}%, Eff {eff:.2f}, "
+                f"Flow {flow:+.2f}, VolAccel {v_accel:.1f}x > VWAP ${vwap_val:.2f}."
+            )
+        elif allow_short and score <= -60 and eff >= 0.40 and flow <= -0.15 and alpha_short <= -0.35 and clean_pd:
+            signal = "SHORT"
+            reason = (
+                f"HAYEK SHORT (Score {score:+d}): α30m {alpha_short:+.2f}%, Eff {eff:.2f}, "
+                f"Flow {flow:+.2f}, VolAccel {v_accel:.1f}x < VWAP ${vwap_val:.2f}."
+            )
+        elif not allow_short and score <= -50 and flow <= -0.15:
+            signal = "SELL"
+            reason = f"HAYEK EXIT (Score {score:+d}): α30m {alpha_short:+.2f}%, Flow {flow:+.2f} (shorting off)."
+        else:
+            distort_tag = " [spike-filtered]" if not clean_pd else ""
+            reason = (
+                f"Hayek α30m {alpha_short:+.2f}% · Eff {eff:.2f} · Flow {flow:+.2f} · "
+                f"VolAccel {v_accel:.1f}x · Score {score:+d}{distort_tag}"
+            )
+    elif strat == "orb_breakout":
         if last > orb_hi and last > vwap_val and rvol >= 1.4 and r7 <= 78:
             signal = "BUY"
             reason = f"ORB LONG breakout > ${orb_hi:.2f} & VWAP ${vwap_val:.2f} (RVOL {rvol:.1f}x, Score {score:+d})."
