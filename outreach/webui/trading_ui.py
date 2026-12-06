@@ -14,9 +14,12 @@ from typing import Any
 
 from flask import Blueprint, Response, jsonify, request
 
-from config import DESK_DIR
+from pathlib import Path
+
 from trading import broker, engine, store as trading_store
 from webui.theme import EL_GRANDE_CSS, shell_close, shell_open
+
+_DESK_DIR = Path(__file__).resolve().parents[2] / "integrations" / "all_by_devoll"
 
 bp = Blueprint("trading", __name__)
 
@@ -36,20 +39,29 @@ _TRADING_KEYS = (
 )
 
 
+def _import_office_settings():
+    try:
+        import office_settings
+        return office_settings
+    except ImportError:
+        if _DESK_DIR.is_dir() and str(_DESK_DIR) not in sys.path:
+            sys.path.insert(0, str(_DESK_DIR))
+        import office_settings
+        return office_settings
+
+
 def _load_saved_settings() -> dict[str, str]:
-    if str(DESK_DIR) not in sys.path:
-        sys.path.insert(0, str(DESK_DIR))
-    import office_settings
-    return office_settings.existing()
+    try:
+        return _import_office_settings().existing()
+    except Exception:
+        return {}
 
 
 def _save_desk_settings(updates: dict[str, str]) -> None:
-    if str(DESK_DIR) not in sys.path:
-        sys.path.insert(0, str(DESK_DIR))
-    import office_settings
-    merged = office_settings.existing()
-    merged.update(updates)
-    office_settings._atomic_write_env(merged)
+    try:
+        _import_office_settings().save(updates)
+    except ImportError:
+        pass
     for k, v in updates.items():
         os.environ[k] = v
 
