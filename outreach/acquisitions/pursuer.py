@@ -32,6 +32,23 @@ Best regards,
 {contact_line}"""
 
 
+
+DEFAULT_REAL_ESTATE_TEMPLATE = """Hi {broker_greeting},
+
+This is {sender_name}, {sender_title} of {company}. We are a local Michigan buyer actively acquiring rental and income-producing real estate{location_phrase} and came across {deal_title}{price_phrase}.
+
+We are specifically looking to purchase on a Michigan Land Contract / 100% seller-financed structure (or flexible owner-carry terms){terms_phrase} so the owner receives steady monthly income, potential capital-gains tax deferral, and a clean closing through a local title company without bank financing delays. We plan to hold the property long-term and work with local property management to keep it well maintained and occupied.
+
+Could you let me know if the seller is open to a land contract or seller-financed terms, and share any rent roll, property tax/expense info, or preferred next steps? If seller financing is off the table, a quick "no" is totally fine so I don't clutter your inbox.
+
+Thank you for your time — hope to hear back soon.
+
+Best regards,
+{sender_name}
+{sender_title}, {company}
+{contact_line}"""
+
+
 DEFAULT_OFFMARKET_TEMPLATE = """Hi {broker_greeting},
 
 This is {sender_name}, {sender_title} of {company}. I'm reaching out owner-to-owner — not as a broker — because we admire the local business you've built ({deal_title}{location_phrase}).
@@ -154,6 +171,7 @@ def compose_inquiry(deal: dict[str, Any], *, step: int = 1) -> tuple[str, str]:
 
     broker_name = str(deal.get("broker_name") or "").strip()
     broker_greeting = broker_name if broker_name else "there"
+    is_re = str(deal.get("asset_type") or "").strip().lower() == "real_estate"
     asset_label = "commercial / rental real estate" if deal.get("asset_type") == "real_estate" else "business"
     deal_title = str(deal.get("title") or "your listing").strip()
     loc = str(deal.get("location") or "").strip()
@@ -168,9 +186,16 @@ def compose_inquiry(deal: dict[str, Any], *, step: int = 1) -> tuple[str, str]:
         if is_offmarket:
             tpl = DEFAULT_OFFMARKET_TEMPLATE
             subject = f"Confidential Owner-to-Owner Inquiry — {deal_title[:65]}"
+        elif is_re and not template_path().is_file() and not os.environ.get("ACQ_EMAIL_TEMPLATE", "").strip():
+            tpl = DEFAULT_REAL_ESTATE_TEMPLATE
+            subject = f"Land Contract / Seller-Financing Buyer Inquiry — {deal_title[:66]}"
         else:
             tpl = load_template()
-            subject = f"Seller-Financing Buyer Inquiry — {deal_title[:72]}"
+            subject = (
+                f"Land Contract / Seller-Financing Buyer Inquiry — {deal_title[:66]}"
+                if is_re
+                else f"Seller-Financing Buyer Inquiry — {deal_title[:72]}"
+            )
     elif step == 2:
         if is_offmarket:
             tpl = DEFAULT_OFFMARKET_STEP2_TEMPLATE

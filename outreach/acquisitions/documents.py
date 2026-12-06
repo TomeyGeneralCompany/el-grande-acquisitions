@@ -135,7 +135,8 @@ def generate_loi_pdf(
     today = datetime.now().strftime("%B %d, %Y")
     deal_title = str(deal.get("title") or "Target Business / Property").strip()
     location = str(deal.get("location") or "United States").strip()
-    asset_label = "Commercial / Investment Real Estate" if deal.get("asset_type") == "real_estate" else "Operating Business & Assets"
+    is_re = str(deal.get("asset_type") or "").strip().lower() == "real_estate"
+    asset_label = "Income-Producing / Rental Real Estate (Land Contract / Seller Financing)" if is_re else "Operating Business & Assets"
     price_str = _money(uw["asking_price_num"]) if uw["asking_price_num"] else (str(deal.get("asking_price") or "Mutually Agreed Price"))
     down_amt = int(round((uw["asking_price_num"] or 0) * (down_pct / 100.0)))
     note_amt = max(0, (uw["asking_price_num"] or 0) - down_amt)
@@ -151,16 +152,32 @@ def generate_loi_pdf(
             f"Listing Reference: {deal.get('listing_url') or 'Direct Broker / Off-Market Submission'}",
         ]),
         ("2. PROPOSED PURCHASE PRICE & ZERO-DOWN SELLER FINANCING STRUCTURE", [
-            f"Proposed Purchase Price: {price_str} (subject to verification of P&L, tax returns, rent roll, and asset schedule).",
+            f"Proposed Purchase Price: {price_str} (subject to verification of {'title commitment, property taxes, inspection, and rent roll/leases' if is_re else 'P&L, tax returns, rent roll, and asset schedule'}).",
             f"Cash Down Payment at Closing: {_money(down_amt) if down_amt > 0 else '$0 (0% Down — 100% Seller-Financed Acquisition)'}.",
-            f"Seller-Carry Promissory Note: {_money(note_amt) if note_amt else price_str} amortized over {uw['term_years']} years at {uw['rate_pct']:.2f}% fixed annual interest.",
-            f"Estimated Monthly Seller-Note Payment: {pmt_str}/month (paid directly to Seller; no prepayment penalty).",
-            "Collateral & Security: Promissory note secured strictly by the acquired business assets / property (non-recourse to Buyer's unrelated parent or sibling entities).",
+            (
+                f"Instrument: Michigan Land Contract (or Seller-Carry Purchase Money Mortgage) for {_money(note_amt) if note_amt else price_str} amortized over {uw['term_years']} years at {uw['rate_pct']:.2f}% fixed annual interest."
+                if is_re
+                else f"Seller-Carry Promissory Note: {_money(note_amt) if note_amt else price_str} amortized over {uw['term_years']} years at {uw['rate_pct']:.2f}% fixed annual interest."
+            ),
+            f"Estimated Monthly {'Land Contract / Seller-Carry' if is_re else 'Seller-Note'} Payment: {pmt_str}/month (paid directly to Seller; no prepayment penalty).",
+            (
+                "Collateral, Title & Management: Secured solely by the acquired real property (non-recourse to Buyer's unrelated entities). Warranty deed held in escrow / transferred upon payoff; Buyer may place licensed local property management (e.g., West Shore Property Management) immediately upon closing."
+                if is_re
+                else "Collateral & Security: Promissory note secured strictly by the acquired business assets / property (non-recourse to Buyer's unrelated parent or sibling entities)."
+            ),
         ]),
         ("3. DUE DILIGENCE, TRANSITION & CLOSING TIMELINE", [
-            f"Due Diligence Period: {int(due_diligence_days)} calendar days following execution of this LOI and delivery of requested financials (2–3 years tax returns/P&L, trailing 12-month statements, leases/rent roll, equipment list, and active customer/vendor agreements).",
-            f"Target Closing Date: Within {int(closing_days)} calendar days of LOI execution, or earlier upon mutual agreement.",
-            "Seller Transition Support: Seller agrees to provide up to 30 days of reasonable transition and training assistance post-closing at no additional cost to ensure smooth handoff of operations and customer relationships.",
+            (
+                f"Due Diligence Period: {int(due_diligence_days)} calendar days following LOI execution for physical property inspection, title commitment & municipal/county tax lien verification, insurance quote, and review of any active leases/rent roll & utility history."
+                if is_re
+                else f"Due Diligence Period: {int(due_diligence_days)} calendar days following execution of this LOI and delivery of requested financials (2–3 years tax returns/P&L, trailing 12-month statements, leases/rent roll, equipment list, and active customer/vendor agreements)."
+            ),
+            f"Target Closing Date: Within {int(closing_days)} calendar days of LOI execution, or earlier upon mutual agreement, through a licensed local Michigan title company / closing attorney.",
+            (
+                "Tenant & Key Handoff: Seller agrees to transfer all keys, tenant security deposits (credited at closing), active leases, and local utility/vendor contacts at closing for immediate lease-up and management."
+                if is_re
+                else "Seller Transition Support: Seller agrees to provide up to 30 days of reasonable transition and training assistance post-closing at no additional cost to ensure smooth handoff of operations and customer relationships."
+            ),
             "Exclusivity & Confidentiality: Upon signing, Seller agrees not to shop or accept competing offers during the Due Diligence Period, and Buyer agrees to maintain strict confidentiality over all non-public records.",
         ]),
         ("4. NON-BINDING NATURE", [
@@ -232,6 +249,84 @@ def generate_buyer_profile_pdf(*, save_copy: bool = True) -> tuple[bytes, str, P
         f"{buyer['company']} — Confidential Buyer Profile & Acquisition Criteria",
     )
     filename = "Tomey-General-Company-Buyer-Profile.pdf"
+    saved_path: Path | None = None
+    if save_copy:
+        out_dir = EXPORTS_DIR / "acquisitions"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        saved_path = out_dir / filename
+        saved_path.write_bytes(pdf_bytes)
+    return pdf_bytes, filename, saved_path
+
+
+def generate_pm_handoff_pdf(
+    deal: dict[str, Any],
+    *,
+    pm_partner: str | None = None,
+    pm_fee_pct: float | None = None,
+    save_copy: bool = True,
+) -> tuple[bytes, str, Path | None]:
+    """Generate a 1-page Property Management Lease-Up & Onboarding Brief PDF (e.g., West Shore Property Management)."""
+    buyer = _buyer_identity()
+    pm_cfg = underwriter.pm_partner_settings()
+    partner = (pm_partner or pm_cfg["pm_partner"]).strip() or "West Shore Property Management"
+    fee_pct = pm_cfg["pm_fee_pct"] if pm_fee_pct is None else float(pm_fee_pct)
+    uw = underwriter.underwrite_deal(deal)
+    rp = underwriter.underwrite_real_estate_rental(
+        deal,
+        monthly_payment=float(uw.get("monthly_payment") or 0),
+        cash_flow_annual=uw.get("cash_flow_num"),
+        pm_partner=partner,
+        pm_fee_pct=fee_pct,
+    )
+    today = datetime.now().strftime("%B %d, %Y")
+    deal_title = str(deal.get("title") or "Manistee County Rental Property").strip()
+    location = str(deal.get("location") or "Manistee County, Michigan").strip()
+    price_str = _money(uw["asking_price_num"]) if uw["asking_price_num"] else (str(deal.get("asking_price") or "TBD"))
+    pmt_str = _money(uw["monthly_payment"]) if uw["monthly_payment"] else "Per final Land Contract"
+
+    proforma_lines = [
+        f"Acquisition Price & Financing: {price_str} — Seller-Financed / Michigan Land Contract ({uw['term_years']} yr @ {uw['rate_pct']:.2f}%, est. {pmt_str}/mo debt service).",
+        f"Assumed Management Fee: {fee_pct:.1f}% of collected monthly rent ({partner}).",
+    ]
+    if rp["has_rent_data"]:
+        proforma_lines.extend([
+            f"Underwritten Monthly Gross/NOI Input: {_money(rp['monthly_gross_or_noi'])}/mo ({'gross rent basis' if rp['basis'] == 'gross_rent' else 'reported NOI basis'}).",
+            f"Estimated Monthly Management Fee ({partner}): {_money(rp['monthly_pm_fee'])}/mo.",
+            f"Projected Net Cash Flow (With {partner}): {_money(rp['managed_monthly_net'])}/mo (DSCR {rp['managed_dscr']:.2f}x).",
+            f"Future Self-Managed Target (In-House Infrastructure): {_money(rp['self_managed_monthly_net'])}/mo (unlocks +{_money(rp['annual_pm_savings_inhouse'])}/yr once transitioned).",
+        ])
+    else:
+        proforma_lines.append("Rent Roll / Market Rent Assessment: Requesting local Manistee County market rent opinion & lease-up timeline from property manager prior to closing.")
+
+    sections = [
+        ("1. PROPERTY & OWNER OVERVIEW", [
+            f"Date: {today}",
+            f"Prepared For: {partner} — Leasing & Property Management Team",
+            f"Property Owner / Acquiring Entity: {buyer['company']} (Single-Asset Property LLC)",
+            f"Owner Principal: {buyer['name']} ({buyer['title']}) | {buyer['phone'] or 'Phone on file'} | {buyer['email'] or '—'}",
+            f"Target Property: {deal_title}",
+            f"Location: {location}",
+            f"Listing Reference: {deal.get('listing_url') or 'Direct Owner / Off-Market Seller-Financed Deal'}",
+        ]),
+        ("2. RENTAL PRO-FORMA & MANAGEMENT ECONOMICS", proforma_lines),
+        ("3. REQUESTED LEASE-UP & MANAGEMENT SCOPE", [
+            "- Pre-Closing Market Rent Check: Confirm achievable monthly rent(s), seasonal demand, and any quick make-ready repairs needed for Manistee County tenants.",
+            "- Marketing & Tenant Placement: Advertise vacancies, conduct showings, run credit/background/income screening, and execute Michigan-compliant leases.",
+            "- Day-to-Day Operations: Collect monthly rent, handle tenant communications, coordinate licensed local maintenance/repairs (with owner approval threshold), and issue monthly owner statements.",
+        ]),
+        ("4. PORTFOLIO GROWTH & TRANSITION ALIGNMENT", [
+            f"{buyer['company']} is building a long-term seller-financed rental portfolio in Manistee County and Northern Michigan. We are partnering with {partner} to get newly acquired units leased and cash-flowing immediately.",
+            "We request a straightforward, transparent management agreement with standard termination/notice terms so we can scale smoothly as our portfolio and internal operations grow.",
+        ]),
+    ]
+    pdf_bytes = _render_pdf_bytes(
+        f"PROPERTY MANAGEMENT LEASE-UP BRIEF — {partner.upper()}",
+        f"{buyer['company']}  |  Manistee County Seller-Financed Real Estate Portfolio",
+        sections,
+        f"Prepared for {partner} — {buyer['company']} Real Estate Acquisitions",
+    )
+    slug = re.sub(r"[^a-z0-9]+", "-", deal_title.lower()).strip("-")[:38] or "property"
+    filename = f"PM-Brief-{deal.get('id', 'draft')}-{slug}.pdf"
     saved_path: Path | None = None
     if save_copy:
         out_dir = EXPORTS_DIR / "acquisitions"

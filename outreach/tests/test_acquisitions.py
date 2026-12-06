@@ -755,5 +755,100 @@ class AcquisitionsTestCase(unittest.TestCase):
         self.assertIn(b"Governed 3-Touch Follow-Up Cadence", r_page.data)
 
 
+
+    def test_v28_manistee_real_estate_seller_financing_and_west_shore_pm(self):
+        """v0.28.0: Manistee County Land Contract scanner, West Shore PM dual pro-forma, PM Brief PDF & 1-click preset."""
+        from acquisitions import (
+            documents as acq_docs,
+            pursuer as acq_pursuer,
+            scanner as acq_scanner,
+            store as acq_store,
+            underwriter as acq_uw,
+        )
+        from webui import app as web_app
+
+        os.environ["ACQ_REGIONS"] = "Manistee County, Onekama, Bear Lake, Michigan"
+        os.environ["ACQ_ASSET_FOCUS"] = "real_estate"
+        os.environ["ACQ_PM_PARTNER"] = "West Shore Property Management"
+        os.environ["ACQ_PM_FEE_PCT"] = "10.0"
+        os.environ["ACQ_RE_OPEX_PCT"] = "30.0"
+
+        # 1. Manistee scanner queries & slug resolution
+        self.assertTrue(acq_scanner._is_manistee_region(["Manistee County", "Michigan"]))
+        self.assertIn("michigan", acq_scanner._extract_state_slugs(["Manistee County"]))
+        qs = acq_scanner.build_scan_queries()
+        self.assertTrue(any("Manistee" in q and "land contract" in q.lower() for q in qs))
+        self.assertTrue(all("bizbuysell" not in q.lower() for q in qs))
+
+        # 2. Dual West Shore PM vs Self-Managed underwriting
+        deal = {
+            "id": 901,
+            "title": "Manistee River Duplex — Land Contract Available",
+            "asset_type": "real_estate",
+            "location": "Manistee, MI",
+            "asking_price": "$180,000",
+            "asking_price_num": 180_000,
+            "cash_flow": "$2,800/mo gross rent",
+            "cash_flow_num": 33_600,
+            "terms_note": "Zero down Michigan Land Contract available",
+            "broker_email": "owner@manisteerentals.test",
+            "broker_name": "Jim",
+        }
+        uw = acq_uw.underwrite_deal(deal, annual_rate_pct=7.0, term_years=15, down_pct=0.0)
+        self.assertIn("rental_proforma", uw)
+        rp = uw["rental_proforma"]
+        self.assertEqual(rp["pm_partner"], "West Shore Property Management")
+        self.assertEqual(rp["basis"], "gross_rent")
+        self.assertEqual(rp["monthly_pm_fee"], 280)
+        self.assertGreater(rp["self_managed_monthly_net"], rp["managed_monthly_net"])
+        self.assertEqual(rp["annual_pm_savings_inhouse"], 3360)
+
+        # 3. Structure advisor recommends Standalone Property LLC + West Shore PM
+        st = acq_uw.analyze_structure(deal, [])
+        self.assertEqual(st["recommendation"], "RUN_STANDALONE")
+        self.assertIn("West Shore Property Management", st["headline"])
+
+        # 4. Michigan Land Contract outreach email copy
+        subj, body = acq_pursuer.compose_inquiry(deal, step=1)
+        self.assertIn("Land Contract", subj)
+        self.assertIn("Michigan Land Contract", body)
+        self.assertIn("local property management", body.lower())
+
+        # 5. Michigan Land Contract LOI PDF + West Shore PM Lease-Up Brief PDF
+        loi_bytes, loi_name, _ = acq_docs.generate_loi_pdf(deal, term_years=15, save_copy=False)
+        self.assertTrue(loi_bytes.startswith(b"%PDF"))
+        self.assertTrue(loi_name.endswith(".pdf"))
+        pm_bytes, pm_name, _ = acq_docs.generate_pm_handoff_pdf(deal, save_copy=False)
+        self.assertTrue(pm_bytes.startswith(b"%PDF"))
+        self.assertIn("PM-Brief", pm_name)
+
+        # 6. Flask preset endpoint + PM Brief PDF route
+        conn = acq_store.connect()
+        try:
+            did, _ = acq_store.upsert_deal(conn, {
+                "deal_key": "manistee-re-test-901",
+                **{k: v for k, v in deal.items() if k != "id"},
+            })
+        finally:
+            conn.close()
+        client = web_app.app.test_client()
+        r_pre = client.post("/api/acquisitions/preset/manistee-real-estate")
+        self.assertEqual(r_pre.status_code, 200)
+        pdata = r_pre.get_json()
+        self.assertTrue(pdata["ok"])
+        self.assertEqual(pdata["preset"]["ACQ_PM_PARTNER"], "West Shore Property Management")
+        self.assertEqual(pdata["preset"]["ACQ_ASSET_FOCUS"], "real_estate")
+
+        r_pdf = client.get(f"/acquisitions/deal/{did}/pm-brief.pdf")
+        self.assertEqual(r_pdf.status_code, 200)
+        self.assertEqual(r_pdf.mimetype, "application/pdf")
+        self.assertTrue(r_pdf.data.startswith(b"%PDF"))
+
+        r_page = client.get("/acquisitions")
+        self.assertEqual(r_page.status_code, 200)
+        self.assertIn(b"Apply Manistee County Real Estate + West Shore PM Preset", r_page.data)
+        self.assertIn(b"West Shore Property Management", r_page.data)
+
+
 if __name__ == "__main__":
     unittest.main()

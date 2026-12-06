@@ -130,6 +130,9 @@ def _render_acquisitions_page(stage_filter: str = "", filter_mode: str = "") -> 
     skip_overpriced = _cfg("ACQ_SKIP_OVERPRICED", "0") == "1"
     note_rate = _cfg("ACQ_NOTE_RATE_PCT", "7.0")
     note_years = _cfg("ACQ_NOTE_YEARS", "10")
+    pm_partner = _cfg("ACQ_PM_PARTNER", "West Shore Property Management")
+    pm_fee_pct = _cfg("ACQ_PM_FEE_PCT", "10.0")
+    re_opex_pct = _cfg("ACQ_RE_OPEX_PCT", "30.0")
     browser_enabled = _cfg("ACQ_BROWSER_SCRAPE_ENABLED", "0") == "1"
     sms_enabled = _cfg("ACQ_SMS_ENABLED", "0") == "1"
     form_enabled = _cfg("ACQ_FORM_SUBMIT_ENABLED", "0") == "1"
@@ -287,6 +290,20 @@ def _render_acquisitions_page(stage_filter: str = "", filter_mode: str = "") -> 
         pmt_html = f'<div style="font-size:12px">0%-Down Note: <strong>${pmt:,}/mo</strong></div>' if pmt else ""
         net_sign = "+" if mnet >= 0 else "-"
         net_html = f'<div style="font-size:12px">Est. Net: <strong>{net_sign}${abs(mnet):,}/mo</strong></div>' if (pmt and d.get("cash_flow_num")) else ""
+        pm_html = ""
+        pm_btn = ""
+        if str(d.get("asset_type") or "") == "real_estate":
+            pm_btn = f'<a class="btn" href="/acquisitions/deal/{did}/pm-brief.pdf" style="padding:5px 8px;font-size:11px;background:#000;border:1px solid #fde68a;color:#fde68a">PM Brief PDF</a>'
+            rp = acq_uw.underwrite_real_estate_rental(d, monthly_payment=float(pmt), cash_flow_annual=d.get("cash_flow_num"))
+            if rp["has_rent_data"] and pmt:
+                msign = "+" if rp["managed_monthly_net"] >= 0 else "-"
+                ssign = "+" if rp["self_managed_monthly_net"] >= 0 else "-"
+                pm_html = (
+                    f'<div style="font-size:11px;background:rgba(0,0,0,.38);padding:4px 6px;border-radius:5px;margin-top:4px;border:1px solid rgba(253,230,138,.45)">'
+                    f'<strong>{html.escape(rp["pm_partner"])} ({rp["pm_fee_pct"]:.0f}%):</strong> {msign}${abs(rp["managed_monthly_net"]):,}/mo ({rp["managed_dscr"]:.2f}x)<br>'
+                    f'<strong>Self-Managed Later:</strong> {ssign}${abs(rp["self_managed_monthly_net"]):,}/mo (+${rp["annual_pm_savings_inhouse"]:,}/yr)'
+                    f'</div>'
+                )
         sig_html = f'<div style="font-size:11px;opacity:.9;margin-top:3px">{signals}</div>' if signals else ""
         loc_html = f" · {loc}" if loc else ""
         row_highlight = "background:rgba(12,124,89,.32);" if stage == "interested" else (
@@ -298,7 +315,7 @@ def _render_acquisitions_page(stage_filter: str = "", filter_mode: str = "") -> 
             f'<div style="margin-top:6px">{title_link}</div>'
             f'<div style="font-size:12px;opacity:.9">{asset_lbl} · {platform}{loc_html}</div>'
             f'{struct_html}</td>'
-            f'<td><strong>{price}</strong>{cf_html}{pmt_html}{net_html}'
+            f'<td><strong>{price}</strong>{cf_html}{pmt_html}{net_html}{pm_html}'
             f'<div style="margin-top:5px">{_verdict_badge(verdict, dscr)}</div>'
             f'<div style="font-size:12px;margin-top:4px">Score: <strong>{score}/100</strong></div>'
             f'{sig_html}</td>'
@@ -306,7 +323,7 @@ def _render_acquisitions_page(stage_filter: str = "", filter_mode: str = "") -> 
             f'<td>{reply_cell}</td>'
             f'<td><div style="display:flex;flex-wrap:wrap;gap:5px">'
             f'<a class="btn" href="/acquisitions/deal/{did}/diligence" style="padding:5px 8px;font-size:11px;background:#000;border:1px solid #fff;color:#fff">Diligence</a>'
-            f'<a class="btn" href="/acquisitions/deal/{did}/loi.pdf" style="padding:5px 8px;font-size:11px;background:#000;border:1px solid #00c4bf;color:#00c4bf">LOI PDF</a>'
+            f'<a class="btn" href="/acquisitions/deal/{did}/loi.pdf" style="padding:5px 8px;font-size:11px;background:#000;border:1px solid #00c4bf;color:#00c4bf">LOI PDF</a>{pm_btn}'
             f"<button type='button' onclick=\"setStage({did},'under_contract')\" style='padding:5px 8px;font-size:11px;background:#1565c0'>Contract</button>"
             f"<button type='button' onclick=\"setStage({did},'interested')\" style='padding:5px 8px;font-size:11px;background:#0c7c59'>YES</button>"
             f"<button type='button' onclick=\"setStage({did},'declined')\" style='padding:5px 8px;font-size:11px;background:#c9031e'>NO</button>"
@@ -411,6 +428,7 @@ def _render_acquisitions_page(stage_filter: str = "", filter_mode: str = "") -> 
   </div>
   <p id="acq-status" class="hint" style="margin-top:10px">{html.escape(smtp_note)}</p>
   <div class="acq-actions">
+    <button type="button" onclick="runAction('/api/acquisitions/preset/manistee-real-estate','Applying Manistee County Seller-Financed Real Estate + West Shore PM preset…')" style="background:#000;border:2px solid #00e5dc;color:#00e5dc;font-weight:900">Apply Manistee County Real Estate + West Shore PM Preset</button>
     <button type="button" onclick="runAction('/api/acquisitions/scan','Scanning business brokerages & real estate platforms…')">Scan Brokerages Now</button>
     <button type="button" onclick="runAction('/api/acquisitions/offmarket-scan','Finding unlisted retiring local owners directly…')" style="background:#000;border:1px solid #fde68a;color:#fde68a">Scan Off-Market Owners</button>
     <button type="button" onclick="runAction('/api/acquisitions/chambers/scan','Harvesting Northern Michigan Chambers of Commerce for 20+ yr retiring-owner businesses…')" style="background:#000;border:1px solid #00e5dc;color:#00e5dc">Scan Local Chambers (Retiring Owners)</button>
@@ -560,8 +578,11 @@ def _render_acquisitions_page(stage_filter: str = "", filter_mode: str = "") -> 
           <option value="1"{_sel(skip_overpriced)}>Auto-Skip Overpriced Deals (DSCR &lt; 1.0)</option>
         </select>
       </div>
-      <div class="acq-field"><label>0%-Down Note Rate (%)</label><input name="note_rate" value="{html.escape(note_rate)}"></div>
-      <div class="acq-field"><label>0%-Down Note Term (Years)</label><input name="note_years" type="number" min="1" max="30" value="{html.escape(note_years)}"></div>
+      <div class="acq-field"><label>0%-Down Note / Land Contract Rate (%)</label><input name="note_rate" value="{html.escape(note_rate)}"></div>
+      <div class="acq-field"><label>0%-Down Note / Land Contract Term (Years)</label><input name="note_years" type="number" min="1" max="30" value="{html.escape(note_years)}"></div>
+      <div class="acq-field"><label>Real Estate Property Manager Partner</label><input name="pm_partner" value="{html.escape(pm_partner)}" placeholder="West Shore Property Management"></div>
+      <div class="acq-field"><label>Property Management Fee (%)</label><input name="pm_fee_pct" value="{html.escape(pm_fee_pct)}" placeholder="10.0"></div>
+      <div class="acq-field"><label>Rental OpEx Reserve (Tax/Ins/Vacancy %)</label><input name="re_opex_pct" value="{html.escape(re_opex_pct)}" placeholder="30.0"></div>
       <div class="acq-field"><label>Max Asking Price (USD)</label><input name="max_price" value="{html.escape(max_price)}"></div>
       <div class="acq-field"><label>Daily Email Cap</label><input name="daily_cap" type="number" min="1" max="100" value="{html.escape(daily_cap)}"></div>
       <div class="acq-field"><label>Auto-Scan Every (Hours)</label><input name="scan_hours" type="number" min="1" max="72" value="{html.escape(scan_hours)}"></div>
@@ -789,6 +810,7 @@ def _render_diligence_page(deal_id: int) -> str | None:
 <div style="display:flex;flex-wrap:wrap;gap:10px;margin-bottom:14px">
   <a class="btn secondary" href="/acquisitions">← Back to Acquisitions</a>
   <a class="btn" href="/acquisitions/deal/{deal_id}/loi.pdf" style="background:#000;border:1px solid #00c4bf;color:#00c4bf">Download LOI PDF</a>
+  {'<a class="btn" href="/acquisitions/deal/' + str(deal_id) + '/pm-brief.pdf" style="background:#000;border:1px solid #fde68a;color:#fde68a">Download West Shore PM Lease-Up Brief PDF</a>' if str(deal.get('asset_type') or '') == 'real_estate' else ''}
 </div>
 
 <section>
@@ -910,6 +932,60 @@ def acquisitions_loi_pdf(deal_id: int):
         return jsonify({"ok": False, "error": "Deal not found"}), 404
     pdf_bytes, filename, _ = acq_docs.generate_loi_pdf(deal)
     return Response(pdf_bytes, mimetype="application/pdf", headers={"Content-Disposition": f'attachment; filename="{filename}"'})
+
+
+@bp.route("/acquisitions/deal/<int:deal_id>/pm-brief.pdf")
+def acquisitions_pm_brief_pdf(deal_id: int):
+    conn = acq_store.connect()
+    try:
+        deal = acq_store.get_deal(conn, deal_id)
+    finally:
+        conn.close()
+    if not deal:
+        return "Deal not found", 404
+    pdf_bytes, filename, _ = acq_docs.generate_pm_handoff_pdf(deal, save_copy=True)
+    return Response(
+        pdf_bytes,
+        mimetype="application/pdf",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+@bp.route("/api/acquisitions/preset/manistee-real-estate", methods=["POST"])
+def acquisitions_manistee_re_preset():
+    """1-click preset configuring Manistee County Seller-Financed Real Estate + West Shore Property Management."""
+    preset = {
+        "ACQ_REGIONS": "Manistee County, Manistee, Onekama, Bear Lake, Filer City, Kaleva, Wellston, Ludington, Michigan",
+        "ACQ_ASSET_FOCUS": "real_estate",
+        "ACQ_ZERO_DOWN_ONLY": "0",
+        "ACQ_NOTE_RATE_PCT": "7.0",
+        "ACQ_NOTE_YEARS": "15",
+        "ACQ_PM_PARTNER": "West Shore Property Management",
+        "ACQ_PM_FEE_PCT": "10.0",
+        "ACQ_RE_OPEX_PCT": "30.0",
+        "ACQ_CHAMBER_ENABLED": "1",
+        "ACQ_FOLLOWUP_ENABLED": "1",
+        "ACQ_FOLLOWUP_DAY2": "4",
+        "ACQ_FOLLOWUP_DAY3": "10",
+    }
+    try:
+        _save_desk_settings(preset)
+        conn = acq_store.connect()
+        try:
+            re_uw = acq_store.reunderwrite_all_deals(conn)
+        finally:
+            conn.close()
+    except Exception as exc:
+        return jsonify({"ok": False, "error": str(exc)}), 500
+    return jsonify({
+        "ok": True,
+        "preset": preset,
+        "reunderwritten": re_uw,
+        "message": (
+            f"Manistee County Seller-Financed Real Estate + West Shore Property Management preset applied "
+            f"(15-yr Land Contract @ 7%, 10% PM fee; re-underwrote {re_uw} deals). Click Scan Brokerages Now to hunt Manistee County listings."
+        ),
+    })
 
 
 @bp.route("/acquisitions/buyer-profile.pdf")
@@ -1065,6 +1141,15 @@ def acquisitions_save_settings():
     except (ValueError, TypeError):
         note_rate = "7.00"
     note_years = _safe_int(data.get("note_years"), 10, 1, 30)
+    pm_partner = _sanitize_env_line(data.get("pm_partner", "West Shore Property Management")) or "West Shore Property Management"
+    try:
+        pm_fee_pct = f"{max(0.0, min(30.0, float(str(data.get('pm_fee_pct', '10.0') or '10.0').strip()))):.2f}"
+    except (ValueError, TypeError):
+        pm_fee_pct = "10.00"
+    try:
+        re_opex_pct = f"{max(0.0, min(65.0, float(str(data.get('re_opex_pct', '30.0') or '30.0').strip()))):.2f}"
+    except (ValueError, TypeError):
+        re_opex_pct = "30.00"
     digest_hour = _safe_int(data.get("digest_hour"), 8, 0, 23)
     brokerage_urls = _sanitize_env_line(data.get("brokerage_urls", ""), sep="; ")
     custom_queries = _sanitize_env_line(data.get("custom_queries", ""), sep="; ")
@@ -1099,6 +1184,9 @@ def acquisitions_save_settings():
         "ACQ_SKIP_OVERPRICED": _flag("skip_overpriced", "0"),
         "ACQ_NOTE_RATE_PCT": note_rate,
         "ACQ_NOTE_YEARS": note_years,
+        "ACQ_PM_PARTNER": pm_partner,
+        "ACQ_PM_FEE_PCT": pm_fee_pct,
+        "ACQ_RE_OPEX_PCT": re_opex_pct,
         "ACQ_BROWSER_SCRAPE_ENABLED": _flag("browser_scrape", "0"),
         "ACQ_SMS_ENABLED": _flag("sms_enabled", "0"),
         "ACQ_FORM_SUBMIT_ENABLED": _flag("form_submit", "0"),

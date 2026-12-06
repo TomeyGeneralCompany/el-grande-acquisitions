@@ -42,6 +42,100 @@ def monthly_amortized_payment(principal: float, annual_rate_pct: float, term_yea
     return principal * (r * factor) / (factor - 1.0)
 
 
+
+def pm_partner_settings() -> dict[str, Any]:
+    """Return active Property Management partner & Manistee County rental operating assumptions."""
+    partner = os.environ.get("ACQ_PM_PARTNER", "West Shore Property Management").strip() or "West Shore Property Management"
+    try:
+        pm_fee_pct = max(0.0, min(30.0, float(os.environ.get("ACQ_PM_FEE_PCT", "10.0") or "10.0")))
+    except ValueError:
+        pm_fee_pct = 10.0
+    try:
+        opex_pct = max(0.0, min(65.0, float(os.environ.get("ACQ_RE_OPEX_PCT", "30.0") or "30.0")))
+    except ValueError:
+        opex_pct = 30.0
+    return {
+        "pm_partner": partner,
+        "pm_fee_pct": round(pm_fee_pct, 2),
+        "opex_pct": round(opex_pct, 2),
+    }
+
+
+def underwrite_real_estate_rental(
+    deal: dict[str, Any],
+    *,
+    monthly_payment: float,
+    cash_flow_annual: int | None,
+    pm_partner: str | None = None,
+    pm_fee_pct: float | None = None,
+    opex_pct: float | None = None,
+) -> dict[str, Any]:
+    """Dual rental pro-forma comparing Third-Party Property Management (e.g. West Shore PM) vs. Self-Managed."""
+    cfg = pm_partner_settings()
+    partner = (pm_partner or cfg["pm_partner"]).strip() or "West Shore Property Management"
+    fee_pct = cfg["pm_fee_pct"] if pm_fee_pct is None else max(0.0, min(30.0, float(pm_fee_pct)))
+    op_pct = cfg["opex_pct"] if opex_pct is None else max(0.0, min(65.0, float(opex_pct)))
+
+    if not cash_flow_annual or cash_flow_annual <= 0:
+        return {
+            "pm_partner": partner,
+            "pm_fee_pct": fee_pct,
+            "opex_pct": op_pct,
+            "has_rent_data": False,
+            "basis": "missing",
+            "monthly_gross_or_noi": 0,
+            "monthly_opex_reserve": 0,
+            "monthly_pm_fee": 0,
+            "managed_noi_monthly": 0,
+            "managed_monthly_net": 0,
+            "managed_dscr": 0.0,
+            "self_managed_noi_monthly": 0,
+            "self_managed_monthly_net": 0,
+            "self_managed_dscr": 0.0,
+            "annual_pm_savings_inhouse": 0,
+        }
+
+    raw_cf = str(deal.get("cash_flow") or "").lower()
+    raw_terms = str(deal.get("terms_note") or "").lower()
+    is_gross_rent = any(k in raw_cf for k in ("rent", "gross")) or ("gross rent" in raw_terms)
+    monthly_in = float(cash_flow_annual) / 12.0
+    if is_gross_rent:
+        monthly_opex = monthly_in * (op_pct / 100.0)
+        monthly_pm_fee = monthly_in * (fee_pct / 100.0)
+        self_noi = max(0.0, monthly_in - monthly_opex)
+        managed_noi = max(0.0, self_noi - monthly_pm_fee)
+        basis = "gross_rent"
+    else:
+        monthly_opex = 0.0
+        monthly_pm_fee = monthly_in * (fee_pct / 100.0)
+        self_noi = monthly_in
+        managed_noi = max(0.0, monthly_in - monthly_pm_fee)
+        basis = "reported_noi"
+
+    annual_debt = float(monthly_payment) * 12.0
+    managed_net = managed_noi - float(monthly_payment)
+    self_net = self_noi - float(monthly_payment)
+    managed_dscr = round((managed_noi * 12.0) / annual_debt, 2) if annual_debt > 0 else 0.0
+    self_dscr = round((self_noi * 12.0) / annual_debt, 2) if annual_debt > 0 else 0.0
+    return {
+        "pm_partner": partner,
+        "pm_fee_pct": fee_pct,
+        "opex_pct": op_pct,
+        "has_rent_data": True,
+        "basis": basis,
+        "monthly_gross_or_noi": int(round(monthly_in)),
+        "monthly_opex_reserve": int(round(monthly_opex)),
+        "monthly_pm_fee": int(round(monthly_pm_fee)),
+        "managed_noi_monthly": int(round(managed_noi)),
+        "managed_monthly_net": int(round(managed_net)),
+        "managed_dscr": managed_dscr,
+        "self_managed_noi_monthly": int(round(self_noi)),
+        "self_managed_monthly_net": int(round(self_net)),
+        "self_managed_dscr": self_dscr,
+        "annual_pm_savings_inhouse": int(round(monthly_pm_fee * 12.0)),
+    }
+
+
 def underwrite_deal(
     deal: dict[str, Any],
     *,
@@ -60,10 +154,11 @@ def underwrite_deal(
     years = max(1, min(30, years))
 
     price = deal.get("asking_price_num") or parse_money(deal.get("asking_price"))
-    cf_annual = deal.get("cash_flow_num") or parse_money(deal.get("cash_flow"))
-    # If cash flow looks like a monthly figure (explicit /mo or < $8,000 on a >$100k deal), annualize
+    stored_cf = deal.get("cash_flow_num")
+    cf_annual = stored_cf if stored_cf else parse_money(deal.get("cash_flow"))
+    # Only annualize when parsed from a monthly string (never double-multiply an already-annualized cash_flow_num)
     cf_raw_str = str(deal.get("cash_flow") or "").lower()
-    if cf_annual and ("/mo" in cf_raw_str or "month" in cf_raw_str):
+    if cf_annual and not stored_cf and ("/mo" in cf_raw_str or "month" in cf_raw_str):
         cf_annual *= 12
 
     if not price:
@@ -120,7 +215,7 @@ def underwrite_deal(
         verdict = "OVERPRICED"
         positive = False
 
-    return {
+    result = {
         "asking_price_num": int(price),
         "cash_flow_num": int(cf_annual),
         "financed_amount": int(round(financed)),
@@ -134,6 +229,13 @@ def underwrite_deal(
         "verdict": verdict,
         "schedules": schedules,
     }
+    if str(deal.get("asset_type") or "").strip().lower() == "real_estate":
+        result["rental_proforma"] = underwrite_real_estate_rental(
+            deal,
+            monthly_payment=pmt,
+            cash_flow_annual=int(cf_annual),
+        )
+    return result
 
 
 def _tokenize_industry(text: str) -> set[str]:
@@ -164,9 +266,11 @@ def analyze_structure(deal: dict[str, Any], subsidiaries: list[dict[str, Any]]) 
 
     # Real estate or high-liability / >$350k deals generally benefit from standalone LLC ring-fencing
     if is_real_estate:
+        pm_cfg = pm_partner_settings()
+        pm_name = pm_cfg["pm_partner"]
         recommendation = "RUN_STANDALONE"
-        headline = "Run as Standalone Property LLC (Hold under Tomey General Company)"
-        matched_name = best_match["name"] if best_match else ""
+        headline = f"Standalone Property LLC + Day-1 Lease-Up via {pm_name} ({pm_cfg['pm_fee_pct']:.0f}% fee)"
+        matched_name = best_match["name"] if best_match else pm_name
     elif best_match and best_overlap >= 1 and (price == 0 or price <= 500_000):
         sub_net = int(best_match.get("monthly_revenue") or 0) - int(best_match.get("monthly_expenses") or 0)
         sub_auto = int(best_match.get("autonomy_score") or 5)
@@ -192,11 +296,19 @@ def analyze_structure(deal: dict[str, Any], subsidiaries: list[dict[str, Any]]) 
         "Exposes the existing subsidiary's cash reserves and assets to the new deal's liabilities and seller note.",
         "Harder to spin off or sell the acquired business cleanly later without untangling books.",
     ]
-    standalone_pros = [
-        "Strict liability ring-fencing: seller note & lawsuits stay isolated from Tomey General Company and sibling LLCs.",
-        "Clean standalone P&L makes future refinancing, SBA buyout, or resale effortless.",
-        "Easy to install an independent general manager paid on store-level profit share.",
-    ]
+    pm_cfg = pm_partner_settings()
+    if is_real_estate:
+        standalone_pros = [
+            "Strict liability ring-fencing: Michigan Land Contract & tenant liability stay isolated inside a dedicated single-asset Property LLC.",
+            f"Immediate lease-up: hand marketing, tenant screening & rent collection to {pm_cfg['pm_partner']} ({pm_cfg['pm_fee_pct']:.0f}% fee) while you build in-house leasing infrastructure.",
+            "Clean standalone rental P&L makes refinancing, portfolio scaling, or transitioning to self-management seamless later.",
+        ]
+    else:
+        standalone_pros = [
+            "Strict liability ring-fencing: seller note & lawsuits stay isolated from Tomey General Company and sibling LLCs.",
+            "Clean standalone P&L makes future refinancing, SBA buyout, or resale effortless.",
+            "Easy to install an independent general manager paid on store-level profit share.",
+        ]
     standalone_cons = [
         "Requires separate EIN, bank account, bookkeeping ledger, and initial manager/operator setup.",
         "Less immediate cost-sharing on shared vehicles, software, or administrative overhead.",

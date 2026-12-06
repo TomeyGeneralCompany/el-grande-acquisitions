@@ -49,7 +49,7 @@ _FINANCING_WEIGHTS: tuple[tuple[str, int, str], ...] = (
 _REAL_ESTATE_HINTS = re.compile(
     r"\b(real\s+estate|commercial\s+property|multifamily|multi-family|apartment|duplex|triplex|fourplex|"
     r"mobile\s+home\s+park|self[\s-]+storage|warehouse|industrial\s+building|strip\s+mall|retail\s+building|"
-    r"rental\s+propert|acres|cap\s+rate|noi|land\s+contract|loopnet|crexi|zillow|realtor|fsbo)\b",
+    r"rental\s+propert|single[\s-]+family|sfh|townhome|condo|residential\s+rental|investment\s+propert|acres|cap\s+rate|noi|land\s+contract|loopnet|crexi|zillow|realtor|fsbo|manistee\s+(?:home|house|rental|duplex|property))\b",
     re.I,
 )
 
@@ -90,9 +90,18 @@ DEFAULT_BROKERAGE_QUERIES = (
     'site:loopnet.com ("zero down" OR "no money down" OR "100% owner financing" OR "owner financing" OR "seller financing") {region}',
     'site:crexi.com ("zero down" OR "100% seller financing" OR "owner financing" OR "seller financing") {region}',
     '"business for sale" ("zero down" OR "no money down" OR "100% seller financing") {region}',
-    '"owner financing" OR "land contract" OR "subject to" ("zero down" OR "no money down") real estate {region}',
+    '"owner financing" OR "land contract" OR "subject to" ("zero down" OR "no money down" OR "seller financing") real estate {region}',
+    '("land contract" OR "owner financing" OR "seller financing") (duplex OR triplex OR fourplex OR multifamily OR "rental property" OR "investment property") {region}',
+    '(site:zillow.com OR site:realtor.com OR site:forsalebyowner.com OR site:craigslist.org) ("land contract" OR "owner financing" OR "seller financing") {region}',
     'site:businessesforsale.com "seller financing" {region}',
     '"business broker" "seller financing" OR "owner carry" {region}',
+)
+
+MANISTEE_REAL_ESTATE_QUERIES = (
+    '("land contract" OR "owner financing" OR "seller financing") ("Manistee" OR "Manistee County" OR "Onekama" OR "Bear Lake" OR "Filer City" OR "Kaleva") Michigan real estate',
+    '("land contract" OR "owner financing" OR "seller financing") (duplex OR multifamily OR apartment OR rental OR house) ("Manistee" OR "Ludington" OR "Benzie" OR "Mason County") Michigan',
+    'site:nmi.craigslist.org ("land contract" OR "owner financing" OR "seller financing") ("Manistee" OR "Ludington" OR "Onekama" OR "Bear Lake" OR "duplex")',
+    '(site:zillow.com OR site:realtor.com OR site:loopnet.com OR site:crexi.com) ("land contract" OR "owner financing" OR "seller financing") "Manistee" Michigan',
 )
 
 
@@ -267,7 +276,7 @@ _US_STATES = (
 )
 
 _STATE_CRAIGSLIST: dict[str, tuple[str, ...]] = {
-    "michigan": ("detroit", "grandrapids", "nmi"),
+    "michigan": ("nmi", "muskegon", "grandrapids", "detroit"),
     "midwest": ("detroit", "chicago", "columbus"),
     "ohio": ("columbus", "cleveland", "cincinnati"),
     "indiana": ("indianapolis", "fortwayne"),
@@ -288,6 +297,18 @@ _STATE_CRAIGSLIST: dict[str, tuple[str, ...]] = {
 }
 
 
+_MANISTEE_LOCAL_HINTS = (
+    "manistee", "onekama", "bear lake", "kaleva", "wellston", "arcadia",
+    "filer", "eastlake", "copemish", "brethren", "ludington", "benzie",
+    "mason county", "northern michigan", "west shore",
+)
+
+
+def _is_manistee_region(regions: list[str]) -> bool:
+    blob = " ".join(str(r or "").lower() for r in regions)
+    return any(h in blob for h in _MANISTEE_LOCAL_HINTS)
+
+
 def _extract_state_slugs(regions: list[str]) -> list[str]:
     slugs: list[str] = []
     for raw in regions:
@@ -298,6 +319,13 @@ def _extract_state_slugs(regions: list[str]) -> list[str]:
             for st in ("michigan", "ohio", "indiana", "wisconsin"):
                 if st not in slugs:
                     slugs.append(st)
+        else:
+            for st in _US_STATES:
+                if f"-{st}" in norm or norm.endswith(st):
+                    if st not in slugs:
+                        slugs.append(st)
+            if any(h.replace(" ", "-") in norm for h in _MANISTEE_LOCAL_HINTS) and "michigan" not in slugs:
+                slugs.append("michigan")
     return slugs[:3]
 
 
@@ -393,11 +421,20 @@ def _scan_craigslist_direct(client: httpx.Client, regions: list[str], *, focus: 
         for c in _STATE_CRAIGSLIST.get(st, ()):
             if c not in cities:
                 cities.append(c)
+    manistee_local = _is_manistee_region(regions)
+    if manistee_local:
+        for local_city in ("muskegon", "nmi"):
+            if local_city in cities:
+                cities.remove(local_city)
+            cities.insert(0, local_city)
     if not cities:
-        cities = ["detroit", "grandrapids"]
+        cities = ["nmi", "grandrapids"]
     targets: list[tuple[str, str]] = []
     for city in cities[:2]:
         if focus in ("both", "real_estate"):
+            if manistee_local and city == "nmi":
+                targets.append((f"https://{city}.craigslist.org/search/rea?query=manistee+land+contract", "Manistee County land contract real estate listing"))
+                targets.append((f"https://{city}.craigslist.org/search/rea?query=manistee", "Manistee County real estate listing"))
             targets.append((f"https://{city}.craigslist.org/search/rea?query=land+contract", "Land contract / owner financed real estate listing"))
             targets.append((f"https://{city}.craigslist.org/search/rea?query=owner+financing", "Owner financing real estate listing"))
         if focus in ("both", "business"):
@@ -591,10 +628,18 @@ def build_scan_queries() -> list[str]:
         return crit["custom_queries"]
     region = crit["regions"][0] if crit["regions"] else "Michigan"
     queries = [tpl.format(region=region) for tpl in DEFAULT_BROKERAGE_QUERIES]
+    if crit["focus"] in ("both", "real_estate") and _is_manistee_region(crit["regions"]):
+        queries = list(MANISTEE_REAL_ESTATE_QUERIES) + queries
     if crit["focus"] == "business":
-        queries = [q for q in queries if "loopnet" not in q and "crexi" not in q and "rental property" not in q]
+        queries = [
+            q for q in queries
+            if not any(tok in q.lower() for tok in ("loopnet", "crexi", "rental property", "zillow", "realtor", "duplex", "land contract"))
+        ]
     elif crit["focus"] == "real_estate":
-        queries = [q for q in queries if "bizbuysell" not in q and "bizquest" not in q and "businessesforsale" not in q]
+        queries = [
+            q for q in queries
+            if not any(tok in q.lower() for tok in ("bizbuysell", "bizquest", "businessesforsale", "business broker", "business for sale"))
+        ]
     return queries
 
 
