@@ -540,7 +540,7 @@ def evaluate_intraday_signal(
                 f"HAYEK 1M BURST (Score {score:+d}): α6m {alpha_short:+.2f}%, Vel {vel_pct_min:+.2f}%/m, "
                 f"Eff {eff:.2f}, Flow {flow:+.2f}, VolAccel {v_accel:.1f}x{intel_tag}."
             )
-        elif (flow <= -0.12 and alpha_short <= -0.10) or (two_red_fade and flow <= 0.0) or score <= -35:
+        elif (flow <= -0.12 and alpha_short <= -0.10) or (two_red_fade and (flow <= 0.0 or vel_pct_min <= -0.25)) or score <= -35:
             signal = "SELL"
             reason = (
                 f"HAYEK 1M VELOCITY DECAY (Score {score:+d}): α6m {alpha_short:+.2f}%, "
