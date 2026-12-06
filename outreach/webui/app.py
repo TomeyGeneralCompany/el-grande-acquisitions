@@ -25,6 +25,7 @@ from config import IDENTITY_IS_PLACEHOLDER, OUTREACH_IDENTITY, SEQUENCE, SMTP, T
 from sequencer import mailer                                            # noqa: E402
 from storage import campaigns, store                                    # noqa: E402
 from webui.acquisitions_ui import bp as acquisitions_bp                 # noqa: E402
+from webui.trading_ui import bp as trading_bp                           # noqa: E402
 from webui.dialer import bp as dialer_bp                                # noqa: E402
 from webui.outreach_api import bp as outreach_api_bp                    # noqa: E402
 from webui.prospects import bp as prospects_bp                          # noqa: E402
@@ -35,6 +36,7 @@ app.register_blueprint(outreach_api_bp)
 app.register_blueprint(prospects_bp)
 app.register_blueprint(dialer_bp)
 app.register_blueprint(acquisitions_bp)
+app.register_blueprint(trading_bp)
 
 _run = {
     "proc": None,

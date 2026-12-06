@@ -908,6 +908,15 @@ def acquisitions_summary():
     return jsonify({"ok": True, "enabled": _cfg("ACQ_AUTOPILOT_ENABLED", "0") == "1", "stats": stats, "treasury": tsum})
 
 
+
+def _safe_trading_companion(conn) -> dict[str, Any]:
+    try:
+        from trading import engine as trading_engine
+        return trading_engine.companion_snapshot(conn)
+    except Exception:
+        return {"mode": "sim", "autopilot_running": False, "equity": 0.0, "day_pl": 0.0, "open_positions": 0, "orders_today": 0}
+
+
 @bp.route("/api/acquisitions/companion")
 def acquisitions_companion_feed():
     """Ultra-lightweight read-only status feed for KaiOS flip-phone companion viewer."""
@@ -919,6 +928,7 @@ def acquisitions_companion_feed():
         guardrails = acq_treasury.evaluate_guardrails(conn)
         ready = acq_store.list_deals(conn, stage="interested", limit=8)
         runs = acq_store.recent_runs(conn, limit=6)
+        trading_snap = _safe_trading_companion(conn)
     finally:
         conn.close()
     return jsonify({
@@ -937,6 +947,7 @@ def acquisitions_companion_feed():
             "forms_submitted": stats["forms_submitted"],
         },
         "subsidiaries": subs,
+        "trading": trading_snap,
         "treasury": {
             "active_notes": tsum["active_notes_count"],
             "monthly_notes_total": tsum["monthly_notes_total"],

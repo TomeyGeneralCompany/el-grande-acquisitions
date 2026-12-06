@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import html
 
-APP_VERSION = "0.21.2"
+APP_VERSION = "0.22.0"
 
 EL_GRANDE_CSS = r"""
 :root {
@@ -541,7 +541,7 @@ pre.log {
 
 
 def _sidebar_html(active: str) -> str:
-    sidebar_active = active if active in ("dialer", "acquisitions") else "prospects"
+    sidebar_active = active if active in ("dialer", "acquisitions", "trading") else "prospects"
     links = [
         ("dashboard", "http://127.0.0.1:8765/#dashboard", "⌂ &nbsp;Dashboard"),
         ("jobs", "http://127.0.0.1:8765/#jobs", "⚒ &nbsp;Jobs"),
@@ -558,6 +558,7 @@ def _sidebar_html(active: str) -> str:
         ("prospects", "/prospects", "◎ &nbsp;Prospects &amp; Outreach"),
         ("dialer", "/dialer", "☎ &nbsp;Power Dialer"),
         ("acquisitions", "/acquisitions", "★ &nbsp;Acquisitions"),
+        ("trading", "/trading", "▲ &nbsp;Stock Trader"),
         ("reports", "http://127.0.0.1:8765/reports/accountant", "▥ &nbsp;Reports &amp; Tax Export"),
         ("setup", "http://127.0.0.1:8765/setup", "✦ &nbsp;Setup Wizard"),
         ("staff", "http://127.0.0.1:8765/staff", "♙ &nbsp;Staff &amp; Roles"),
@@ -590,6 +591,7 @@ def _subnav_html(active: str) -> str:
         ("discovery", "/", "Lead Discovery"),
         ("dialer", "/dialer", "Power Dialer"),
         ("acquisitions", "/acquisitions", "24/7 Acquisitions"),
+        ("trading", "/trading", "Stock Trader"),
         ("drafts", "/email-drafts", "Email Drafts"),
         ("outreach", "/outreach", "Campaigns"),
         ("terminal", "/terminal", "Run Log"),

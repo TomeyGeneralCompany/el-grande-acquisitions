@@ -285,9 +285,27 @@ def _run_acquisitions_pass() -> None:
             log.exception("24/7 Acquisition Autopilot pass failed unexpectedly")
 
 
+def _run_trading_pass() -> None:
+    """Run guarded Stock Trader autopilot cycle if enabled (strictly isolated with own lock)."""
+    if os.environ.get("TRADING_AUTOPILOT_ENABLED", "0").strip() != "1":
+        return
+    tr_lock = OUTLEAD_HOME / "trading-autopilot.lock"
+    with _run_lock(tr_lock) as locked:
+        if not locked:
+            log.info("Another trading autopilot pass is already running; skipping overlap.")
+            return
+        try:
+            from trading import engine as trading_engine
+            res = trading_engine.run_tick()
+            log.info("Stock Trader autopilot pass complete: %s", res)
+        except Exception:
+            log.exception("Stock Trader autopilot pass failed unexpectedly")
+
+
 def main() -> int:
     _load_desk_env_into_process()
     _run_acquisitions_pass()
+    _run_trading_pass()
     if os.environ.get("OUTREACH_AUTOSEND_ENABLED", "0") != "1":
         log.info("Automatic email sending is paused in El Grande settings.")
         return 0
