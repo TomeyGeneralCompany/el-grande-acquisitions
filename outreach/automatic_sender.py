@@ -302,10 +302,27 @@ def _run_trading_pass() -> None:
             log.exception("Stock Trader autopilot pass failed unexpectedly")
 
 
+def _run_command_pass() -> None:
+    """Run 24/7 General Company Command Autopilot pass if enabled (strictly isolated lock)."""
+    if os.environ.get("CMD_AUTOPILOT_ENABLED", "0").strip() != "1":
+        return
+    cmd_lock = OUTLEAD_HOME / "command-autopilot.lock"
+    try:
+        with ProcessLock(cmd_lock):
+            from command import ops as cmd_ops
+            res = cmd_ops.run_command_tick(force=False)
+            log.info("Command Center autopilot pass complete: %s", res)
+    except LockHeldError:
+        log.info("Another command autopilot pass is already running; skipping overlap.")
+    except Exception:
+        log.exception("Command Center autopilot pass failed unexpectedly")
+
+
 def main() -> int:
     _load_desk_env_into_process()
     _run_acquisitions_pass()
     _run_trading_pass()
+    _run_command_pass()
     if os.environ.get("OUTREACH_AUTOSEND_ENABLED", "0") != "1":
         log.info("Automatic email sending is paused in El Grande settings.")
         return 0
