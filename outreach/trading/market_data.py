@@ -478,13 +478,15 @@ def evaluate_intraday_signal(
         # Detects immediate 1m benchmark-relative upward price dispersion, persistent
         # directional Efficiency Ratio, buyer-dominated order flow, and volume surge,
         # and emits immediate SELL the moment 1m velocity/flow decays so capital rotates fast.
-        sym_ret_6m = _window_ret(closes, 6)
-        sym_ret_3m = _window_ret(closes, 3)
+        c6 = closes[-7] if len(closes) >= 7 else closes[0]
+        c3 = closes[-4] if len(closes) >= 4 else closes[0]
+        sym_ret_6m = ((last - c6) / c6 * 100.0) if c6 > 0 else 0.0
+        sym_ret_3m = ((last - c3) / c3 * 100.0) if c3 > 0 else 0.0
         alpha_short = sym_ret_6m - float(bench_ret_short or 0.0)
-        eff = _efficiency_ratio(closes, 8)
-        flow = _signed_order_flow(bars, 6)
-        v_accel = _volume_accel(bars, 3, 18)
-        clean_pd = _anti_spike_ok(bars, 8)
+        eff = price_efficiency_ratio(closes, 8)
+        flow = order_flow_imbalance(bars, 6)
+        v_accel = volume_acceleration(bars, 3, 18)
+        clean_pd = is_clean_price_discovery(bars, 6)
         vel_pct_min = round(sym_ret_3m / 3.0, 3)
         two_red_fade = len(closes) >= 3 and closes[-1] < closes[-2] and closes[-2] < closes[-3]
 

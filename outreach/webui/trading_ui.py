@@ -222,8 +222,9 @@ def _render_trading_page() -> str:
 
     iv_lbl = str(rules.get("bar_interval") or "1m").upper()
     dir_lbl = "2-WAY LONG/SHORT" if rules.get("allow_short") else "LONG-ONLY SEQUENTIAL"
+    mode_prefix = "HIGH-VELOCITY" if iv_lbl == "1M" else "SHORT-TERM"
     horizon_badge = (
-        f'<span style="padding:4px 10px;border-radius:6px;background:#111827;border:1px solid #00beb6;color:#00e5dc;font-weight:900;font-size:12px">HIGH-VELOCITY {iv_lbl} · {dir_lbl}</span>'
+        f'<span style="padding:4px 10px;border-radius:6px;background:#111827;border:1px solid #00beb6;color:#00e5dc;font-weight:900;font-size:12px">{mode_prefix} {iv_lbl} · {dir_lbl}</span>'
         if is_short_term else
         '<span style="padding:4px 10px;border-radius:6px;background:#111827;border:1px solid #94a3b8;color:#e2e8f0;font-weight:800;font-size:12px">LONG-TERM DAILY</span>'
     )
