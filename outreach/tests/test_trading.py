@@ -169,7 +169,7 @@ class TradingTestCase(unittest.TestCase):
                 self.assertTrue(tick["ok"])
                 self.assertTrue(tick["ran"])
                 self.assertGreaterEqual(tick["orders"], 2)  # SELL SPY stop-loss + BUY AAPL
-                self.assertTrue(any("SELL SPY" in o and "Stop-Loss" in o for o in tick["order_list"]))
+                self.assertTrue(any("CLOSE LONG SPY" in o and "Stop-Loss" in o for o in tick["order_list"]), tick["order_list"])
                 self.assertTrue(any("BUY AAPL" in o for o in tick["order_list"]))
                 self.assertEqual(m_mail.call_count, 1)
 
