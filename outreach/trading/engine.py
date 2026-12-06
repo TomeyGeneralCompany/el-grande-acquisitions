@@ -91,6 +91,7 @@ def active_rules() -> dict[str, Any]:
         "bar_interval": bar_interval,
         "allow_short": _cfg_bool("TRADING_ALLOW_SHORT", False),
         "small_cap_focus": _cfg_bool("TRADING_SMALL_CAP_FOCUS", True),
+        "include_penny_stocks": _cfg_bool("TRADING_INCLUDE_PENNY_STOCKS", True),
         "discover_movers": _cfg_bool("TRADING_DISCOVER_MOVERS", True),
         "use_live_intel": _cfg_bool("TRADING_USE_LIVE_INTEL", True),
         "include_leveraged": _cfg_bool("TRADING_INCLUDE_LEVERAGED", False),
@@ -268,6 +269,7 @@ def scan_watchlist(
                 include_leveraged=rules["include_leveraged"],
                 long_only=not rules["allow_short"],
                 small_cap_focus=rules["small_cap_focus"],
+                include_penny_stocks=rules["include_penny_stocks"],
                 client=client,
             )
             open_syms = {p["symbol"] for p in broker.list_positions(conn, mode=rules["mode"])}
@@ -871,6 +873,9 @@ def run_tick(conn=None, *, force: bool = False, ignore_market_hours: bool = Fals
                     continue
                 price = float(item.get("last_price") or 0.0)
                 if price <= 0:
+                    continue
+                if not rules["include_penny_stocks"] and price < 5.0:
+                    blocked_notes.append(f"{sym}: Skipped sub-$5 stock (Listed Penny Stocks option disabled).")
                     continue
                 entry_side = "short" if sig == "SHORT" else "long"
 

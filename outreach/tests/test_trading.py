@@ -924,5 +924,108 @@ class TradingTestCase(unittest.TestCase):
         self.assertIn(b"Apply High-Velocity $1", r_html.data)
 
 
+
+    def test_v29_optional_penny_stocks_and_whole_share_alpaca_fallback(self):
+        """v0.29.0: Optional listed penny stocks ($0.50-$5), adaptive spread cap, and automatic Alpaca whole-share qty fallback."""
+        from trading import broker, engine, screener, store as trading_store, thesis
+        from webui import app as web_app
+
+        # 1. Default rule enables penny stocks as an equal option (without forcing priority over $5+ stocks)
+        rules = engine.active_rules()
+        self.assertTrue(rules["include_penny_stocks"])
+
+        # 2. Adaptive spread tolerance on sub-$5 stocks (1.0% spread passes if EV > 0, still fails if > 1.50% or penny option OFF)
+        sig = {"conviction": 86, "rvol": 2.4, "atr_pct": 2.2, "signal": "BUY"}
+        th_ok = thesis.build_trade_thesis("PENY", "long", 1.25, sig, rules, spread_pct=1.00)
+        self.assertTrue(th_ok["approved"], f"Expected 1.00% spread on $1.25 runner to pass: {th_ok}")
+        th_wide = thesis.build_trade_thesis("PENY", "long", 1.25, sig, rules, spread_pct=1.80)
+        self.assertFalse(th_wide["approved"])
+        rules_no_penny = dict(rules, include_penny_stocks=False)
+        th_off = thesis.build_trade_thesis("PENY", "long", 1.25, sig, rules_no_penny, spread_pct=1.00)
+        self.assertFalse(th_off["approved"])
+
+        # 3. Screener honors include_penny_stocks=True ($0.50 floor) vs False ($5.00 floor) and never prioritizes sub-$5 over $5-$25
+        mock_resp = MagicMock()
+        mock_resp.status_code = 200
+        mock_resp.json.return_value = {
+            "finance": {"result": [{"quotes": [
+                {"symbol": "PENY", "regularMarketPrice": 0.85, "regularMarketChangePercent": 12.0, "regularMarketVolume": 900_000, "shortName": "Penny Runner"},
+                {"symbol": "THIN", "regularMarketPrice": 0.85, "regularMarketChangePercent": 25.0, "regularMarketVolume": 100_000, "shortName": "Illiquid Trap"},
+                {"symbol": "SMCP", "regularMarketPrice": 12.00, "regularMarketChangePercent": 12.0, "regularMarketVolume": 900_000, "shortName": "Small Cap"},
+            ]}]}
+        }
+        fake_cli = MagicMock()
+        fake_cli.get.return_value = mock_resp
+        movers_on = screener.discover_market_movers(
+            limit=10, include_leveraged=False, long_only=True, small_cap_focus=True,
+            include_penny_stocks=True, client=fake_cli,
+        )
+        syms_on = [m["symbol"] for m in movers_on]
+        self.assertIn("PENY", syms_on)
+        self.assertIn("SMCP", syms_on)
+        self.assertNotIn("THIN", syms_on)  # <500k volume sub-$5 trap filtered out
+        self.assertLess(syms_on.index("SMCP"), syms_on.index("PENY"))  # equal-gain $12 small-cap ranks ahead of sub-$5
+
+        movers_off = screener.discover_market_movers(
+            limit=10, include_leveraged=False, long_only=True, small_cap_focus=True,
+            include_penny_stocks=False, client=fake_cli,
+        )
+        syms_off = [m["symbol"] for m in movers_off]
+        self.assertIn("SMCP", syms_off)
+        self.assertNotIn("PENY", syms_off)
+
+        # 4. Broker proactively sends whole-share qty for sub-$5 Alpaca orders & falls back on non-fractionable 422
+        os.environ["ALPACA_API_KEY"] = "PKTEST123"
+        os.environ["ALPACA_API_SECRET"] = "SKTEST456"
+        conn = trading_store.connect()
+        try:
+            posted_payloads = []
+            def _fake_post(url, headers=None, json=None, timeout=12.0):
+                posted_payloads.append(dict(json or {}))
+                resp = MagicMock()
+                if "notional" in (json or {}):
+                    resp.status_code = 422
+                    resp.text = '{"code":40310000,"message":"asset is not fractionable"}'
+                    return resp
+                resp.status_code = 200
+                resp.json.return_value = {
+                    "id": "alp-qty-1", "status": "filled",
+                    "filled_avg_price": "1.20", "filled_qty": (json or {}).get("qty", "1"),
+                }
+                return resp
+
+            with patch.object(broker.httpx, "post", side_effect=_fake_post):
+                # Sub-$5 with $10 notional -> immediately sends qty=8 (no notional failure needed)
+                ok1, info1 = broker.submit_notional_buy(conn, "PENY", 10.0, ref_price=1.20, mode="paper")
+                self.assertTrue(ok1)
+                self.assertEqual(info1["order_class"], "whole_qty")
+                self.assertEqual(posted_payloads[0]["qty"], "8")
+
+                # $6.00 non-fractionable stock with $20 notional -> first tries notional, gets 422, auto-falls back to qty=3
+                posted_payloads.clear()
+                ok2, info2 = broker.submit_notional_buy(conn, "MIDN", 20.0, ref_price=6.00, mode="paper")
+                self.assertTrue(ok2)
+                self.assertEqual(info2["order_class"], "whole_qty")
+                self.assertEqual(len(posted_payloads), 2)
+                self.assertIn("notional", posted_payloads[0])
+                self.assertEqual(posted_payloads[1]["qty"], "3")
+        finally:
+            conn.close()
+            os.environ.pop("ALPACA_API_KEY", None)
+            os.environ.pop("ALPACA_API_SECRET", None)
+
+        # 5. UI toggle persists TRADING_INCLUDE_PENNY_STOCKS cleanly
+        client = web_app.app.test_client()
+        r_page = client.get("/trading")
+        self.assertEqual(r_page.status_code, 200)
+        self.assertIn(b"Listed Penny Stocks ($0.50", r_page.data)
+        r_save = client.post("/api/trading/settings", json={"include_penny_stocks": "0"})
+        self.assertEqual(r_save.status_code, 200)
+        self.assertFalse(engine.active_rules()["include_penny_stocks"])
+        r_save2 = client.post("/api/trading/settings", json={"include_penny_stocks": "1"})
+        self.assertEqual(r_save2.status_code, 200)
+        self.assertTrue(engine.active_rules()["include_penny_stocks"])
+
+
 if __name__ == "__main__":
     unittest.main()

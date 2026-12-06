@@ -56,6 +56,7 @@ _TRADING_KEYS = (
     "TRADING_USE_BRACKET_ORDERS",
     "TRADING_RESPECT_SETTLED_CASH",
     "TRADING_SMALL_CAP_FOCUS",
+    "TRADING_INCLUDE_PENNY_STOCKS",
     "TRADING_BAR_INTERVAL",
     "TRADING_PER_TRADE_PROFIT_USD",
     "ALPACA_API_KEY",
@@ -679,6 +680,12 @@ def _render_trading_page() -> str:
           <option value="0"{_sel(not bool(rules['small_cap_focus']))}>All Market Caps Equally</option>
         </select>
       </label>
+      <label>Listed Penny Stocks ($0.50–$5 Option)
+        <select name="include_penny_stocks">
+          <option value="1"{_sel(bool(rules['include_penny_stocks']))}>Included as Equal Option (Auto Whole-Share Qty Fallback)</option>
+          <option value="0"{_sel(not bool(rules['include_penny_stocks']))}>Excluded ($5+ Stocks Only)</option>
+        </select>
+      </label>
       <label>Intraday Bar Resolution
         <select name="bar_interval">
           <option value="1m"{_sel(rules['bar_interval'] == '1m')}>1-Minute Bars (High-Velocity Sequential)</option>
@@ -959,6 +966,7 @@ async function applyHighVelocityPreset() {{
         strategy: 'hayek_velocity_1m',
         allow_short: '0',
         small_cap_focus: '1',
+        include_penny_stocks: '1',
         bar_interval: '1m',
         discover_movers: '1',
         use_live_intel: '1',
@@ -1203,6 +1211,7 @@ def trading_save_settings_api():
         "TRADING_STRATEGY": strategy,
         "TRADING_ALLOW_SHORT": _safe_bool_str(data.get("allow_short"), False),
         "TRADING_SMALL_CAP_FOCUS": _safe_bool_str(data.get("small_cap_focus"), True),
+        "TRADING_INCLUDE_PENNY_STOCKS": _safe_bool_str(data.get("include_penny_stocks"), True),
         "TRADING_BAR_INTERVAL": bar_iv,
         "TRADING_DISCOVER_MOVERS": _safe_bool_str(data.get("discover_movers"), True),
         "TRADING_INCLUDE_LEVERAGED": _safe_bool_str(data.get("include_leveraged"), False),

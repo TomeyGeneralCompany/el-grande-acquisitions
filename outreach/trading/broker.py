@@ -257,6 +257,7 @@ def submit_notional_buy(
         and whole_qty >= 1
         and take_profit_price > ref_price > stop_loss_price > 0
     )
+    prefer_whole_qty = (ref_price > 0 and ref_price < 5.0 and whole_qty >= 1)
     if attach_bracket:
         payload: dict[str, Any] = {
             "symbol": sym,
@@ -269,6 +270,16 @@ def submit_notional_buy(
             "stop_loss": {"stop_price": f"{round(float(stop_loss_price), 2):.2f}"},
         }
         order_class = "bracket"
+    elif prefer_whole_qty:
+        # Most exchange-listed sub-$5 stocks are non-fractionable on Alpaca; send whole-share qty directly.
+        payload = {
+            "symbol": sym,
+            "qty": str(whole_qty),
+            "side": "buy",
+            "type": "market",
+            "time_in_force": "day",
+        }
+        order_class = "whole_qty"
     else:
         payload = {
             "symbol": sym,
@@ -286,11 +297,33 @@ def submit_notional_buy(
             json=payload,
             timeout=12.0,
         )
+        # Automatic fallback: if Alpaca rejects a notional order because asset is not fractionable
+        # (or rejects a bracket on a sub-$5 / thin-tick stock), immediately retry with whole-share qty if >=1 share.
+        if r.status_code not in (200, 201) and whole_qty >= 1 and order_class in ("simple", "bracket"):
+            err_low = (r.text or "").lower()
+            if order_class == "bracket" or "fraction" in err_low or "notional" in err_low:
+                fallback_payload = {
+                    "symbol": sym,
+                    "qty": str(whole_qty),
+                    "side": "buy",
+                    "type": "market",
+                    "time_in_force": "day",
+                }
+                r2 = httpx.post(
+                    f"{_ALPACA_URLS[m]}/v2/orders",
+                    headers=_alpaca_headers(),
+                    json=fallback_payload,
+                    timeout=12.0,
+                )
+                if r2.status_code in (200, 201):
+                    r = r2
+                    order_class = "whole_qty"
         if r.status_code in (200, 201):
             d = r.json() or {}
             px = float(d.get("filled_avg_price") or ref_price)
-            qty = float(d.get("filled_qty") or d.get("qty") or (whole_qty if attach_bracket else (notional_usd / ref_price if ref_price > 0 else 0.0)))
-            notional_out = round(qty * px, 2) if attach_bracket else round(float(notional_usd), 2)
+            used_qty = order_class in ("bracket", "whole_qty")
+            qty = float(d.get("filled_qty") or d.get("qty") or (whole_qty if used_qty else (notional_usd / ref_price if ref_price > 0 else 0.0)))
+            notional_out = round(qty * px, 2) if used_qty else round(float(notional_usd), 2)
             return True, {
                 "symbol": sym, "side": "long",
                 "notional_usd": notional_out,

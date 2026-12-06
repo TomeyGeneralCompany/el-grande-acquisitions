@@ -131,6 +131,9 @@ def build_trade_thesis(
 
     # Hard quantitative approval gates
     max_spread = float(rules.get("max_spread_pct") or 0.60)
+    if px < 5.0 and bool(rules.get("include_penny_stocks", True)):
+        # A $0.01 bid-ask tick on a $1.00 stock is 1.0%; allow up to 1.50% while still deducting full spread from EV.
+        max_spread = max(max_spread, 1.50)
     min_rr = float(rules.get("min_rr_ratio") or 1.8)
     approved = True
     block_reason = ""

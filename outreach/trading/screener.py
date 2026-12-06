@@ -50,7 +50,12 @@ def _is_tradeable_symbol(sym: str) -> bool:
     return True
 
 
-def _fetch_alpaca_movers(client: httpx.Client, *, long_only: bool = False) -> list[dict[str, Any]]:
+def _fetch_alpaca_movers(
+    client: httpx.Client,
+    *,
+    long_only: bool = False,
+    min_price: float = 0.50,
+) -> list[dict[str, Any]]:
     key = os.environ.get("ALPACA_API_KEY", "").strip()
     secret = os.environ.get("ALPACA_API_SECRET", "").strip()
     if not (key and secret):
@@ -72,7 +77,7 @@ def _fetch_alpaca_movers(client: httpx.Client, *, long_only: bool = False) -> li
                     sym = str(row.get("symbol") or "").upper().strip()
                     px = float(row.get("price") or 0.0)
                     chg = float(row.get("percent_change") or 0.0)
-                    if _is_tradeable_symbol(sym) and px >= 1.0:
+                    if _is_tradeable_symbol(sym) and px >= min_price:
                         out.append({
                             "symbol": sym,
                             "label": f"Alpaca {tag} ({chg:+.1f}%)",
@@ -105,7 +110,12 @@ def _fetch_alpaca_movers(client: httpx.Client, *, long_only: bool = False) -> li
     return out
 
 
-def _fetch_yahoo_screeners(client: httpx.Client, *, long_only: bool = False) -> list[dict[str, Any]]:
+def _fetch_yahoo_screeners(
+    client: httpx.Client,
+    *,
+    long_only: bool = False,
+    min_price: float = 0.50,
+) -> list[dict[str, Any]]:
     out: list[dict[str, Any]] = []
     buckets = [
         ("small_cap_gainers", "Small-Cap Gainer"),
@@ -132,7 +142,8 @@ def _fetch_yahoo_screeners(client: httpx.Client, *, long_only: bool = False) -> 
                 chg = float(q.get("regularMarketChangePercent") or 0.0)
                 vol = int(q.get("regularMarketVolume") or 0)
                 name = str(q.get("shortName") or tag)[:45]
-                if _is_tradeable_symbol(sym) and px >= 1.0 and (vol == 0 or vol >= 250_000):
+                min_vol = 500_000 if px < 5.0 else 250_000
+                if _is_tradeable_symbol(sym) and px >= min_price and (vol == 0 or vol >= min_vol):
                     out.append({
                         "symbol": sym,
                         "label": f"{name} · {tag}",
@@ -146,7 +157,7 @@ def _fetch_yahoo_screeners(client: httpx.Client, *, long_only: bool = False) -> 
     return out
 
 
-def _fetch_nasdaq_movers(client: httpx.Client) -> list[dict[str, Any]]:
+def _fetch_nasdaq_movers(client: httpx.Client, *, min_price: float = 0.50) -> list[dict[str, Any]]:
     out: list[dict[str, Any]] = []
     try:
         r = client.get(
@@ -177,7 +188,7 @@ def _fetch_nasdaq_movers(client: httpx.Client) -> list[dict[str, Any]]:
                     px = float(raw_px) if raw_px else 0.0
                 except ValueError:
                     px = 0.0
-                if _is_tradeable_symbol(sym) and (px == 0.0 or px >= 1.0):
+                if _is_tradeable_symbol(sym) and (px == 0.0 or px >= min_price):
                     out.append({
                         "symbol": sym,
                         "label": f"{str(row.get('name') or tag)[:40]} · {tag}",
@@ -196,17 +207,23 @@ def discover_market_movers(
     include_leveraged: bool = True,
     long_only: bool = False,
     small_cap_focus: bool = False,
+    include_penny_stocks: bool = True,
     client: httpx.Client | None = None,
 ) -> list[dict[str, Any]]:
-    """Return top live market-wide movers (prioritizing small-cap upward bursts when small_cap_focus=True)."""
+    """Return top live market-wide movers.
+
+    When include_penny_stocks=True, listed exchange stocks down to $0.50 (with >=500k vol)
+    compete equally alongside $5+ equities—never artificially prioritized, just available as an option.
+    """
+    min_px = 0.50 if include_penny_stocks else 5.00
     owns = client is None
     cli = client or httpx.Client(timeout=12.0)
     try:
         raw: list[dict[str, Any]] = []
-        raw.extend(_fetch_alpaca_movers(cli, long_only=long_only))
-        raw.extend(_fetch_yahoo_screeners(cli, long_only=long_only))
+        raw.extend(_fetch_alpaca_movers(cli, long_only=long_only, min_price=min_px))
+        raw.extend(_fetch_yahoo_screeners(cli, long_only=long_only, min_price=min_px))
         if len(raw) < 10:
-            raw.extend(_fetch_nasdaq_movers(cli))
+            raw.extend(_fetch_nasdaq_movers(cli, min_price=min_px))
 
         seen: set[str] = set()
         deduped: list[dict[str, Any]] = []
@@ -224,8 +241,10 @@ def discover_market_movers(
             if small_cap_focus:
                 if "small_cap" in src:
                     score += 6.0
-                if 1.0 <= px <= 25.0:
+                if 5.0 <= px <= 25.0:
                     score += 5.0
+                elif 0.50 <= px < 5.0 and include_penny_stocks:
+                    score += 2.5
                 elif 25.0 < px <= 60.0:
                     score += 2.5
             return score
