@@ -972,7 +972,7 @@ def acquisitions_manistee_re_preset():
         _save_desk_settings(preset)
         conn = acq_store.connect()
         try:
-            re_uw = acq_store.reunderwrite_all_deals(conn)
+            re_uw = acq_store.reunderwrite_all(conn)
         finally:
             conn.close()
     except Exception as exc:
