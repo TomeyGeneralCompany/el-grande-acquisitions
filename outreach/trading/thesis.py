@@ -103,7 +103,10 @@ def build_trade_thesis(
         move_sign = "+"
 
     # Estimated time to reach target
-    if is_short_term:
+    if strat == "hayek_velocity_1m":
+        bars_needed = expected_move_pct / max(0.25, atr_pct * (0.75 + 0.15 * min(rvol, 3.0)))
+        est_minutes = int(max(2, min(30, round(bars_needed * 2.5))))
+    elif is_short_term:
         bars_needed = expected_move_pct / max(0.30, atr_pct * (0.70 + 0.15 * min(rvol, 3.0)))
         est_minutes = int(max(10, min(180, round(bars_needed * 8.0))))
     else:
@@ -147,6 +150,7 @@ def build_trade_thesis(
 
     # Plain one-sentence justification grounded in actual live numbers & catalysts
     strat_label = {
+        "hayek_velocity_1m": "Hayek 1m",
         "hayek_price_discovery": "Hayek",
         "intraday_scalp_both": "Scalp",
         "orb_breakout": "ORB",

@@ -55,12 +55,16 @@ _TRADING_KEYS = (
     "TRADING_ROTATE_ENABLED",
     "TRADING_USE_BRACKET_ORDERS",
     "TRADING_RESPECT_SETTLED_CASH",
+    "TRADING_SMALL_CAP_FOCUS",
+    "TRADING_BAR_INTERVAL",
+    "TRADING_PER_TRADE_PROFIT_USD",
     "ALPACA_API_KEY",
     "ALPACA_API_SECRET",
 )
 
 _STRATEGY_LABELS = {
-    "hayek_price_discovery": "Hayekian Price-Discovery (Relative Dispersion + Order-Flow + Efficiency)",
+    "hayek_velocity_1m": "Hayekian 1-Min High-Velocity Sequential (Long-Only Small-Cap Bursts)",
+    "hayek_price_discovery": "Hayekian Price-Discovery (5-Min Relative Dispersion + Order-Flow + Efficiency)",
     "intraday_scalp_both": "2-Way Intraday Scalp (VWAP + EMA 9/21 + MACD + RVOL)",
     "orb_breakout": "Opening Range Breakout (ORB 15m + RVOL + VWAP)",
     "vwap_reversion": "VWAP Stretch Snapback (±1.8σ + RSI 7)",
@@ -216,8 +220,10 @@ def _render_trading_page() -> str:
     else:
         mode_badge = '<span style="padding:4px 10px;border-radius:6px;background:#007a76;color:#fff;font-weight:900;font-size:12px">BUILT-IN SIMULATOR</span>'
 
+    iv_lbl = str(rules.get("bar_interval") or "1m").upper()
+    dir_lbl = "2-WAY LONG/SHORT" if rules.get("allow_short") else "LONG-ONLY SEQUENTIAL"
     horizon_badge = (
-        '<span style="padding:4px 10px;border-radius:6px;background:#111827;border:1px solid #00beb6;color:#00e5dc;font-weight:900;font-size:12px">SHORT-TERM 5M · 2-WAY LONG/SHORT</span>'
+        f'<span style="padding:4px 10px;border-radius:6px;background:#111827;border:1px solid #00beb6;color:#00e5dc;font-weight:900;font-size:12px">HIGH-VELOCITY {iv_lbl} · {dir_lbl}</span>'
         if is_short_term else
         '<span style="padding:4px 10px;border-radius:6px;background:#111827;border:1px solid #94a3b8;color:#e2e8f0;font-weight:800;font-size:12px">LONG-TERM DAILY</span>'
     )
@@ -646,8 +652,9 @@ def _render_trading_page() -> str:
       </label>
       <label>Strategy Engine
         <select name="strategy">
-          <optgroup label="Short-Term Intraday (5-Min · 2-Way LONG &amp; SHORT)">
-            <option value="hayek_price_discovery"{_sel(rules['strategy'] == 'hayek_price_discovery')}>Hayekian Price-Discovery (Relative Dispersion + Order-Flow + Efficiency)</option>
+          <optgroup label="High-Velocity Short-Duration Sequential (1-Min / 5-Min)">
+            <option value="hayek_velocity_1m"{_sel(rules['strategy'] == 'hayek_velocity_1m')}>Hayekian 1-Min High-Velocity Sequential (Long-Only Small-Cap Bursts)</option>
+            <option value="hayek_price_discovery"{_sel(rules['strategy'] == 'hayek_price_discovery')}>Hayekian Price-Discovery (5-Min Relative Dispersion + Order-Flow + Efficiency)</option>
             <option value="intraday_scalp_both"{_sel(rules['strategy'] == 'intraday_scalp_both')}>2-Way Intraday Scalp (VWAP + EMA 9/21 + MACD + RVOL)</option>
             <option value="orb_breakout"{_sel(rules['strategy'] == 'orb_breakout')}>Opening Range Breakout (ORB 15m + RVOL + VWAP)</option>
             <option value="vwap_reversion"{_sel(rules['strategy'] == 'vwap_reversion')}>VWAP Stretch Snapback (±1.8σ + RSI 7)</option>
@@ -659,10 +666,22 @@ def _render_trading_page() -> str:
           </optgroup>
         </select>
       </label>
-      <label>Short Selling (2-Way Trading)
+      <label>Trade Direction (Short-Duration Long vs Short-Selling)
         <select name="allow_short">
-          <option value="1"{_sel(bool(rules['allow_short']))}>Enabled — Trade Both LONG &amp; SHORT</option>
-          <option value="0"{_sel(not bool(rules['allow_short']))}>Long Only (Disable Shorting)</option>
+          <option value="0"{_sel(not bool(rules['allow_short']))}>Long-Only Rapid Bursts (Default — Zero Short-Selling)</option>
+          <option value="1"{_sel(bool(rules['allow_short']))}>2-Way (Allow Short-Selling Too)</option>
+        </select>
+      </label>
+      <label>Small-Cap Fast-Mover Priority
+        <select name="small_cap_focus">
+          <option value="1"{_sel(bool(rules['small_cap_focus']))}>Enabled — Prioritize Sub-$50 Small-Cap Gainers &amp; Bursts</option>
+          <option value="0"{_sel(not bool(rules['small_cap_focus']))}>All Market Caps Equally</option>
+        </select>
+      </label>
+      <label>Intraday Bar Resolution
+        <select name="bar_interval">
+          <option value="1m"{_sel(rules['bar_interval'] == '1m')}>1-Minute Bars (High-Velocity Sequential)</option>
+          <option value="5m"{_sel(rules['bar_interval'] == '5m')}>5-Minute Bars (Intraday Swing)</option>
         </select>
       </label>
       <label>Live Market-Wide Mover Screener
@@ -710,6 +729,9 @@ def _render_trading_page() -> str:
       <label>Auto Take-Profit (%)
         <input name="take_profit_pct" value="{rules['take_profit_pct']:.1f}">
       </label>
+      <label>Per-Trade Dollar Harvest ($ · 0=Use % TP/Trail)
+        <input name="per_trade_profit_usd" value="{rules['per_trade_profit_usd']:.2f}">
+      </label>
       <label>Auto Trailing Stop-Loss (% · 0=Off)
         <input name="trailing_stop_pct" value="{rules['trailing_stop_pct']:.1f}">
       </label>
@@ -737,10 +759,11 @@ def _render_trading_page() -> str:
       <label>Base Bankroll Retained After Sweep ($ USD)
         <input name="target_reset_base_usd" value="{rules['target_reset_base_usd']:.2f}">
       </label>
-      <label>When Daily Target Hit
+      <label>When $100 Target Hit
         <select name="target_action">
-          <option value="flatten_sweep_pause"{_sel(rules['target_action'] == 'flatten_sweep_pause')}>Flatten All, Sweep Profit &amp; Pause Today</option>
-          <option value="flatten_sweep_continue"{_sel(rules['target_action'] == 'flatten_sweep_continue')}>Flatten All, Sweep Profit &amp; Keep Trading Base</option>
+          <option value="flatten_withdraw_stop"{_sel(rules['target_action'] == 'flatten_withdraw_stop')}>Flatten All, Pull 100% Out &amp; STOP Autopilot Until Re-Funded</option>
+          <option value="flatten_sweep_pause"{_sel(rules['target_action'] == 'flatten_sweep_pause')}>Flatten All, Sweep Above Base &amp; Pause Today</option>
+          <option value="flatten_sweep_continue"{_sel(rules['target_action'] == 'flatten_sweep_continue')}>Flatten All, Sweep Above Base &amp; Keep Trading Base</option>
         </select>
       </label>
       <label>Min Reward-to-Risk Ratio (Thesis Gate)
@@ -779,6 +802,7 @@ def _render_trading_page() -> str:
     </div>
     <div style="margin-top:12px;display:flex;gap:10px;align-items:center;flex-wrap:wrap">
       <button type="submit" style="background:#0c7c59">Save Trading Settings</button>
+      <button type="button" onclick="applyHighVelocityPreset()" style="background:#007a76">Apply High-Velocity $1 → $100 Small-Cap Preset</button>
       <span id="tr-save-msg" class="muted"></span>
     </div>
   </form>
@@ -921,6 +945,53 @@ async function runBacktest() {{
   }} catch (e) {{
     box.textContent = 'Backtest error: ' + e.message;
   }}
+}}
+async function applyHighVelocityPreset() {{
+  const msg = document.getElementById('tr-save-msg');
+  msg.textContent = 'Applying High-Velocity 1-Min Long-Only Small-Cap Sequential preset…';
+  try {{
+    const r = await fetch('/api/trading/settings', {{
+      method: 'POST',
+      headers: {{'Content-Type': 'application/json'}},
+      body: JSON.stringify({{
+        mode: 'sim',
+        strategy: 'hayek_velocity_1m',
+        allow_short: '0',
+        small_cap_focus: '1',
+        bar_interval: '1m',
+        discover_movers: '1',
+        use_live_intel: '1',
+        include_leveraged: '0',
+        sizing_mode: 'pct_equity',
+        position_size_pct: '99',
+        max_order_usd: '500',
+        min_cash_reserve_usd: '0',
+        max_positions: '1',
+        max_daily_orders: '500',
+        stop_loss_pct: '1.2',
+        take_profit_pct: '2.5',
+        trailing_stop_pct: '0.6',
+        per_trade_profit_usd: '0',
+        daily_loss_limit_pct: '10.0',
+        flatten_eod: '1',
+        pdt_guard: '0',
+        poll_seconds: '15',
+        daily_target_usd: '100',
+        target_reset_base_usd: '0',
+        target_action: 'flatten_withdraw_stop',
+        min_rr_ratio: '1.6',
+        max_spread_pct: '0.60',
+        time_stop_minutes: '6',
+        rotate_enabled: '1',
+        use_bracket_orders: '1',
+        respect_settled_cash: '1'
+      }})
+    }});
+    const d = await r.json();
+    if (!r.ok) throw new Error(d.error || 'Preset failed.');
+    msg.textContent = d.message || 'Preset applied!';
+    setTimeout(() => location.reload(), 650);
+  }} catch (e) {{ msg.textContent = 'Error: ' + e.message; }}
 }}
 </script>
 """
@@ -1113,42 +1184,48 @@ def trading_save_settings_api():
     mode = str(data.get("mode") or "sim").strip().lower()
     if mode not in ("sim", "paper", "live"):
         mode = "sim"
-    strategy = str(data.get("strategy") or "hayek_price_discovery").strip().lower()
+    strategy = str(data.get("strategy") or "hayek_velocity_1m").strip().lower()
     if strategy not in engine.ALL_STRATEGIES:
-        strategy = "hayek_price_discovery"
+        strategy = "hayek_velocity_1m"
     sizing_mode = str(data.get("sizing_mode") or "pct_equity").strip().lower()
     if sizing_mode not in ("pct_equity", "fixed_usd"):
         sizing_mode = "pct_equity"
-    target_action = str(data.get("target_action") or "flatten_sweep_pause").strip().lower()
-    if target_action not in ("flatten_sweep_pause", "flatten_sweep_continue"):
-        target_action = "flatten_sweep_pause"
+    target_action = str(data.get("target_action") or "flatten_withdraw_stop").strip().lower()
+    if target_action not in ("flatten_withdraw_stop", "flatten_sweep_pause", "flatten_sweep_continue"):
+        target_action = "flatten_withdraw_stop"
+    bar_iv = str(data.get("bar_interval") or ("1m" if strategy == "hayek_velocity_1m" else "5m")).strip().lower()
+    if bar_iv not in ("1m", "5m"):
+        bar_iv = "1m" if strategy == "hayek_velocity_1m" else "5m"
 
     updates = {
         "TRADING_MODE": mode,
         "TRADING_STRATEGY": strategy,
-        "TRADING_ALLOW_SHORT": _safe_bool_str(data.get("allow_short"), True),
+        "TRADING_ALLOW_SHORT": _safe_bool_str(data.get("allow_short"), False),
+        "TRADING_SMALL_CAP_FOCUS": _safe_bool_str(data.get("small_cap_focus"), True),
+        "TRADING_BAR_INTERVAL": bar_iv,
         "TRADING_DISCOVER_MOVERS": _safe_bool_str(data.get("discover_movers"), True),
-        "TRADING_INCLUDE_LEVERAGED": _safe_bool_str(data.get("include_leveraged"), True),
+        "TRADING_INCLUDE_LEVERAGED": _safe_bool_str(data.get("include_leveraged"), False),
         "TRADING_SIZING_MODE": sizing_mode,
-        "TRADING_POSITION_SIZE_PCT": _safe_float(data.get("position_size_pct"), 45.0, 1.0, 99.0),
+        "TRADING_POSITION_SIZE_PCT": _safe_float(data.get("position_size_pct"), 99.0, 1.0, 100.0),
         "TRADING_MAX_ORDER_USD": _safe_float(data.get("max_order_usd"), 500.0, 1.0, 100000.0),
         "TRADING_MIN_CASH_RESERVE_USD": _safe_float(data.get("min_cash_reserve_usd"), 0.0, 0.0, 1_000_000.0),
-        "TRADING_MAX_POSITIONS": _safe_int(data.get("max_positions"), 5, 1, 30),
-        "TRADING_MAX_DAILY_ORDERS": _safe_int(data.get("max_daily_orders"), 20, 1, 200),
-        "TRADING_DAILY_LOSS_LIMIT_PCT": _safe_float(data.get("daily_loss_limit_pct"), 8.0, 0.5, 50.0),
-        "TRADING_STOP_LOSS_PCT": _safe_float(data.get("stop_loss_pct"), 2.5, 0.3, 40.0),
-        "TRADING_TAKE_PROFIT_PCT": _safe_float(data.get("take_profit_pct"), 6.0, 0.5, 200.0),
-        "TRADING_TRAILING_STOP_PCT": _safe_float(data.get("trailing_stop_pct"), 1.5, 0.0, 25.0),
+        "TRADING_MAX_POSITIONS": _safe_int(data.get("max_positions"), 1, 1, 30),
+        "TRADING_MAX_DAILY_ORDERS": _safe_int(data.get("max_daily_orders"), 500, 1, 2000),
+        "TRADING_DAILY_LOSS_LIMIT_PCT": _safe_float(data.get("daily_loss_limit_pct"), 10.0, 0.5, 50.0),
+        "TRADING_STOP_LOSS_PCT": _safe_float(data.get("stop_loss_pct"), 1.2, 0.3, 40.0),
+        "TRADING_TAKE_PROFIT_PCT": _safe_float(data.get("take_profit_pct"), 2.5, 0.3, 200.0),
+        "TRADING_TRAILING_STOP_PCT": _safe_float(data.get("trailing_stop_pct"), 0.6, 0.0, 25.0),
+        "TRADING_PER_TRADE_PROFIT_USD": _safe_float(data.get("per_trade_profit_usd"), 0.0, 0.0, 10000.0),
         "TRADING_FLATTEN_EOD": _safe_bool_str(data.get("flatten_eod"), True),
         "TRADING_PDT_GUARD": _safe_bool_str(data.get("pdt_guard"), False),
-        "TRADING_POLL_SECONDS": _safe_int(data.get("poll_seconds"), 60, 15, 900),
+        "TRADING_POLL_SECONDS": _safe_int(data.get("poll_seconds"), 15, 5, 900),
         "TRADING_DAILY_TARGET_USD": _safe_float(data.get("daily_target_usd"), 100.0, 0.0, 10_000_000.0),
-        "TRADING_TARGET_RESET_BASE_USD": _safe_float(data.get("target_reset_base_usd"), 1.0, 1.0, 100_000.0),
+        "TRADING_TARGET_RESET_BASE_USD": _safe_float(data.get("target_reset_base_usd"), 0.0, 0.0, 100_000.0),
         "TRADING_TARGET_ACTION": target_action,
         "TRADING_USE_LIVE_INTEL": _safe_bool_str(data.get("use_live_intel"), True),
-        "TRADING_MIN_RR_RATIO": _safe_float(data.get("min_rr_ratio"), 1.8, 0.5, 10.0),
+        "TRADING_MIN_RR_RATIO": _safe_float(data.get("min_rr_ratio"), 1.6, 0.5, 10.0),
         "TRADING_MAX_SPREAD_PCT": _safe_float(data.get("max_spread_pct"), 0.60, 0.05, 5.0),
-        "TRADING_TIME_STOP_MINUTES": _safe_int(data.get("time_stop_minutes"), 25, 0, 240),
+        "TRADING_TIME_STOP_MINUTES": _safe_int(data.get("time_stop_minutes"), 6, 0, 240),
         "TRADING_ROTATE_ENABLED": _safe_bool_str(data.get("rotate_enabled"), True),
         "TRADING_USE_BRACKET_ORDERS": _safe_bool_str(data.get("use_bracket_orders"), True),
         "TRADING_RESPECT_SETTLED_CASH": _safe_bool_str(data.get("respect_settled_cash"), True),

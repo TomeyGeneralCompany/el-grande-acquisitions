@@ -50,7 +50,7 @@ def _is_tradeable_symbol(sym: str) -> bool:
     return True
 
 
-def _fetch_alpaca_movers(client: httpx.Client) -> list[dict[str, Any]]:
+def _fetch_alpaca_movers(client: httpx.Client, *, long_only: bool = False) -> list[dict[str, Any]]:
     key = os.environ.get("ALPACA_API_KEY", "").strip()
     secret = os.environ.get("ALPACA_API_SECRET", "").strip()
     if not (key and secret):
@@ -66,7 +66,8 @@ def _fetch_alpaca_movers(client: httpx.Client) -> list[dict[str, Any]]:
         )
         if r.status_code == 200:
             d = r.json() or {}
-            for bucket, tag in (("gainers", "Gainer"), ("losers", "Loser")):
+            m_buckets = (("gainers", "Gainer"),) if long_only else (("gainers", "Gainer"), ("losers", "Loser"))
+            for bucket, tag in m_buckets:
                 for row in d.get(bucket) or []:
                     sym = str(row.get("symbol") or "").upper().strip()
                     px = float(row.get("price") or 0.0)
@@ -104,14 +105,17 @@ def _fetch_alpaca_movers(client: httpx.Client) -> list[dict[str, Any]]:
     return out
 
 
-def _fetch_yahoo_screeners(client: httpx.Client) -> list[dict[str, Any]]:
+def _fetch_yahoo_screeners(client: httpx.Client, *, long_only: bool = False) -> list[dict[str, Any]]:
     out: list[dict[str, Any]] = []
-    for scr_id, tag in (
+    buckets = [
+        ("small_cap_gainers", "Small-Cap Gainer"),
+        ("aggressive_small_caps", "Small-Cap Burst"),
         ("day_gainers", "Top Gainer"),
-        ("day_losers", "Top Loser"),
         ("most_actives", "Most Active"),
-        ("small_cap_gainers", "Small-Cap Mover"),
-    ):
+    ]
+    if not long_only:
+        buckets.append(("day_losers", "Top Loser"))
+    for scr_id, tag in buckets:
         try:
             r = client.get(
                 "https://query2.finance.yahoo.com/v1/finance/screener/predefined/saved",
@@ -190,22 +194,43 @@ def discover_market_movers(
     *,
     limit: int = 24,
     include_leveraged: bool = True,
+    long_only: bool = False,
+    small_cap_focus: bool = False,
     client: httpx.Client | None = None,
 ) -> list[dict[str, Any]]:
-    """Return top live market-wide movers (gainers, losers, high-volume ADRs & optional 2x/3x ETFs)."""
+    """Return top live market-wide movers (prioritizing small-cap upward bursts when small_cap_focus=True)."""
     owns = client is None
     cli = client or httpx.Client(timeout=12.0)
     try:
         raw: list[dict[str, Any]] = []
-        raw.extend(_fetch_alpaca_movers(cli))
-        raw.extend(_fetch_yahoo_screeners(cli))
+        raw.extend(_fetch_alpaca_movers(cli, long_only=long_only))
+        raw.extend(_fetch_yahoo_screeners(cli, long_only=long_only))
         if len(raw) < 10:
             raw.extend(_fetch_nasdaq_movers(cli))
 
         seen: set[str] = set()
         deduped: list[dict[str, Any]] = []
-        # Sort by absolute intraday move so biggest movers rise to the top
-        raw.sort(key=lambda x: abs(float(x.get("change_pct") or 0.0)), reverse=True)
+
+        def _rank_key(item: dict[str, Any]) -> float:
+            chg = float(item.get("change_pct") or 0.0)
+            px = float(item.get("price") or 0.0)
+            src = str(item.get("source") or "")
+            if long_only:
+                if chg < -1.0:
+                    return -100.0 + chg
+                score = max(0.0, chg)
+            else:
+                score = abs(chg)
+            if small_cap_focus:
+                if "small_cap" in src:
+                    score += 6.0
+                if 1.0 <= px <= 25.0:
+                    score += 5.0
+                elif 25.0 < px <= 60.0:
+                    score += 2.5
+            return score
+
+        raw.sort(key=_rank_key, reverse=True)
         for item in raw:
             sym = item["symbol"]
             if sym in seen:

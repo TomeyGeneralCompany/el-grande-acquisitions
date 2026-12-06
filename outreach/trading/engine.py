@@ -30,6 +30,7 @@ from trading import broker, intelligence, market_data, screener, store as tradin
 log = get_logger(__name__)
 
 ALL_STRATEGIES = (
+    "hayek_velocity_1m",
     "hayek_price_discovery",
     "intraday_scalp_both",
     "orb_breakout",
@@ -68,43 +69,51 @@ def _cfg_bool(key: str, default: bool) -> bool:
 
 
 def active_rules() -> dict[str, Any]:
-    strategy = os.environ.get("TRADING_STRATEGY", "hayek_price_discovery").strip().lower()
+    strategy = os.environ.get("TRADING_STRATEGY", "hayek_velocity_1m").strip().lower()
     if strategy not in ALL_STRATEGIES:
-        strategy = "hayek_price_discovery"
+        strategy = "hayek_velocity_1m"
     sizing_mode = os.environ.get("TRADING_SIZING_MODE", "pct_equity").strip().lower()
     if sizing_mode not in ("pct_equity", "fixed_usd"):
         sizing_mode = "pct_equity"
-    target_action = os.environ.get("TRADING_TARGET_ACTION", "flatten_sweep_pause").strip().lower()
-    if target_action not in ("flatten_sweep_pause", "flatten_sweep_continue"):
-        target_action = "flatten_sweep_pause"
+    target_action = os.environ.get("TRADING_TARGET_ACTION", "flatten_withdraw_stop").strip().lower()
+    if target_action not in ("flatten_withdraw_stop", "flatten_sweep_pause", "flatten_sweep_continue"):
+        target_action = "flatten_withdraw_stop"
+    bar_raw = os.environ.get("TRADING_BAR_INTERVAL", "").strip().lower()
+    if bar_raw in ("1m", "5m"):
+        bar_interval = bar_raw
+    else:
+        bar_interval = "1m" if strategy == "hayek_velocity_1m" else "5m"
     return {
         "mode": broker.active_mode(),
         "enabled": _cfg_bool("TRADING_AUTOPILOT_ENABLED", False),
         "strategy": strategy,
         "is_short_term": strategy in market_data.SHORT_TERM_STRATEGIES,
-        "allow_short": _cfg_bool("TRADING_ALLOW_SHORT", True),
+        "bar_interval": bar_interval,
+        "allow_short": _cfg_bool("TRADING_ALLOW_SHORT", False),
+        "small_cap_focus": _cfg_bool("TRADING_SMALL_CAP_FOCUS", True),
         "discover_movers": _cfg_bool("TRADING_DISCOVER_MOVERS", True),
         "use_live_intel": _cfg_bool("TRADING_USE_LIVE_INTEL", True),
-        "include_leveraged": _cfg_bool("TRADING_INCLUDE_LEVERAGED", True),
+        "include_leveraged": _cfg_bool("TRADING_INCLUDE_LEVERAGED", False),
         "sizing_mode": sizing_mode,
-        "position_size_pct": _cfg_float("TRADING_POSITION_SIZE_PCT", 45.0, 1.0, 99.0),
+        "position_size_pct": _cfg_float("TRADING_POSITION_SIZE_PCT", 99.0, 1.0, 100.0),
         "max_order_usd": _cfg_float("TRADING_MAX_ORDER_USD", 500.0, 1.0, 100000.0),
-        "max_positions": _cfg_int("TRADING_MAX_POSITIONS", 5, 1, 30),
-        "max_daily_orders": _cfg_int("TRADING_MAX_DAILY_ORDERS", 20, 1, 200),
+        "max_positions": _cfg_int("TRADING_MAX_POSITIONS", 1, 1, 30),
+        "max_daily_orders": _cfg_int("TRADING_MAX_DAILY_ORDERS", 500, 1, 2000),
         "min_cash_reserve_usd": _cfg_float("TRADING_MIN_CASH_RESERVE_USD", 0.0, 0.0, 1_000_000.0),
-        "daily_loss_limit_pct": _cfg_float("TRADING_DAILY_LOSS_LIMIT_PCT", 8.0, 0.5, 50.0),
-        "stop_loss_pct": _cfg_float("TRADING_STOP_LOSS_PCT", 2.5, 0.3, 40.0),
-        "take_profit_pct": _cfg_float("TRADING_TAKE_PROFIT_PCT", 6.0, 0.5, 200.0),
-        "trailing_stop_pct": _cfg_float("TRADING_TRAILING_STOP_PCT", 1.5, 0.0, 25.0),
+        "daily_loss_limit_pct": _cfg_float("TRADING_DAILY_LOSS_LIMIT_PCT", 10.0, 0.5, 50.0),
+        "stop_loss_pct": _cfg_float("TRADING_STOP_LOSS_PCT", 1.2, 0.3, 40.0),
+        "take_profit_pct": _cfg_float("TRADING_TAKE_PROFIT_PCT", 2.5, 0.3, 200.0),
+        "trailing_stop_pct": _cfg_float("TRADING_TRAILING_STOP_PCT", 0.6, 0.0, 25.0),
+        "per_trade_profit_usd": _cfg_float("TRADING_PER_TRADE_PROFIT_USD", 0.0, 0.0, 10000.0),
         "flatten_eod": _cfg_bool("TRADING_FLATTEN_EOD", True),
         "pdt_guard": _cfg_bool("TRADING_PDT_GUARD", False),
-        "poll_seconds": _cfg_int("TRADING_POLL_SECONDS", 60, 15, 900),
+        "poll_seconds": _cfg_int("TRADING_POLL_SECONDS", 15, 5, 900),
         "daily_target_usd": _cfg_float("TRADING_DAILY_TARGET_USD", 100.0, 0.0, 10_000_000.0),
-        "target_reset_base_usd": _cfg_float("TRADING_TARGET_RESET_BASE_USD", 1.0, 1.0, 100_000.0),
+        "target_reset_base_usd": _cfg_float("TRADING_TARGET_RESET_BASE_USD", 0.0, 0.0, 100_000.0),
         "target_action": target_action,
-        "min_rr_ratio": _cfg_float("TRADING_MIN_RR_RATIO", 1.8, 0.5, 10.0),
+        "min_rr_ratio": _cfg_float("TRADING_MIN_RR_RATIO", 1.6, 0.5, 10.0),
         "max_spread_pct": _cfg_float("TRADING_MAX_SPREAD_PCT", 0.60, 0.05, 5.0),
-        "time_stop_minutes": _cfg_int("TRADING_TIME_STOP_MINUTES", 25, 0, 240),
+        "time_stop_minutes": _cfg_int("TRADING_TIME_STOP_MINUTES", 6, 0, 240),
         "rotate_enabled": _cfg_bool("TRADING_ROTATE_ENABLED", True),
         "use_bracket_orders": _cfg_bool("TRADING_USE_BRACKET_ORDERS", True),
         "respect_settled_cash": _cfg_bool("TRADING_RESPECT_SETTLED_CASH", True),
@@ -255,8 +264,10 @@ def scan_watchlist(
         # 1. Live Market-Wide Mover Discovery (gainers, losers, global ADRs, small caps, 2x/3x ETFs)
         if do_discover:
             movers = screener.discover_market_movers(
-                limit=16,
+                limit=24,
                 include_leveraged=rules["include_leveraged"],
+                long_only=not rules["allow_short"],
+                small_cap_focus=rules["small_cap_focus"],
                 client=client,
             )
             open_syms = {p["symbol"] for p in broker.list_positions(conn, mode=rules["mode"])}
@@ -291,8 +302,9 @@ def scan_watchlist(
 
         bench_short, bench_sess = 0.0, 0.0
         cached_spy: tuple[list[dict[str, float]], str] | None = None
-        if strat == "hayek_price_discovery":
-            spy_bars, spy_src = market_data.fetch_intraday_bars("SPY", interval="5m", client=client)
+        bar_iv = "1m" if strat == "hayek_velocity_1m" else rules["bar_interval"]
+        if strat in ("hayek_velocity_1m", "hayek_price_discovery"):
+            spy_bars, spy_src = market_data.fetch_intraday_bars("SPY", interval=bar_iv, client=client)
             if spy_bars:
                 bench_short, bench_sess = market_data.benchmark_returns(spy_bars)
                 cached_spy = (spy_bars, spy_src)
@@ -313,7 +325,7 @@ def scan_watchlist(
                 if sym == "SPY" and cached_spy is not None:
                     bars, source = cached_spy
                 else:
-                    bars, source = market_data.fetch_intraday_bars(sym, interval="5m", client=client)
+                    bars, source = market_data.fetch_intraday_bars(sym, interval=bar_iv, client=client)
                 if not bars:
                     errors += 1
                     continue
@@ -620,17 +632,32 @@ def execute_profit_sweep(
     note_extra = ""
     status = "swept"
 
+    effective_base = 0.0 if (action == "flatten_withdraw_stop" and not manual and base <= 0.0) else base
     if mode == "sim":
-        swept = trading_store.sim_withdraw_to_base(conn, retain_base_usd=base)
-        note_extra = f"Withdrew ${swept:,.2f} to Vault; simulator cash reset to ${base:,.2f}."
+        swept = trading_store.sim_withdraw_to_base(conn, retain_base_usd=effective_base)
+        if effective_base <= 0.0:
+            note_extra = f"Pulled 100% (${swept:,.2f}) into Profit Vault; trading cash is now $0.00."
+        else:
+            note_extra = f"Withdrew ${swept:,.2f} to Vault; simulator cash reset to ${effective_base:,.2f}."
     else:
-        new_floor = max(float(rules["min_cash_reserve_usd"]), swept)
+        new_floor = max(float(rules["min_cash_reserve_usd"]), eq_before if effective_base <= 0.0 else swept)
         os.environ["TRADING_MIN_CASH_RESERVE_USD"] = f"{new_floor:.2f}"
         status = "locked_for_withdrawal"
         note_extra = (
             f"Flattened to cash & locked ${new_floor:,.2f} protected cash reserve floor. "
             "Withdraw via https://app.alpaca.markets/live/dashboard/banking"
         )
+
+    autopilot_stopped = False
+    if action == "flatten_withdraw_stop" and not manual:
+        os.environ["TRADING_AUTOPILOT_ENABLED"] = "0"
+        autopilot_stopped = True
+        try:
+            import office_settings
+            office_settings.save({"TRADING_AUTOPILOT_ENABLED": "0"})
+        except Exception:
+            pass
+        note_extra += " Autopilot STOPPED automatically — re-fund account and turn Autopilot ON to start a new run."
 
     sweep_reason = reason or (
         f"Manual profit sweep (${eq_before:,.2f} -> keep ${base:,.2f})"
@@ -669,7 +696,12 @@ def execute_profit_sweep(
         "closed_positions": closed,
         "vault_total_usd": vault_tot,
         "action": action,
-        "message": f"TARGET HIT! Flattened {len(closed)} position(s), swept ${swept:,.2f} into Profit Vault (kept ${base:,.2f}).",
+        "autopilot_stopped": autopilot_stopped,
+        "message": (
+            f"TARGET HIT! Flattened {len(closed)} position(s), pulled 100% (${swept:,.2f}) into Profit Vault & STOPPED Autopilot. Re-fund to start again."
+            if autopilot_stopped else
+            f"TARGET HIT! Flattened {len(closed)} position(s), swept ${swept:,.2f} into Profit Vault (kept ${effective_base:,.2f})."
+        ),
     }
 
 
@@ -704,7 +736,7 @@ def run_tick(conn=None, *, force: bool = False, ignore_market_hours: bool = Fals
 
         if (
             rules["daily_target_usd"] > 0
-            and rules["target_action"] == "flatten_sweep_pause"
+            and rules["target_action"] in ("flatten_sweep_pause", "flatten_withdraw_stop")
             and trading_store.target_hit_today(conn, mode=rules["mode"])
         ):
             trading_store.record_run(
@@ -727,7 +759,7 @@ def run_tick(conn=None, *, force: bool = False, ignore_market_hours: bool = Fals
                 detail=sw.get("message", "Daily target swept")[:300],
                 started_at=started, ended_at=datetime.now().isoformat(timespec="seconds"),
             )
-            if rules["target_action"] == "flatten_sweep_pause":
+            if rules["target_action"] in ("flatten_sweep_pause", "flatten_withdraw_stop"):
                 return {
                     "ok": True, "ran": True, "market_open": True, "target_hit": True,
                     "sweep": sw, "mode": rules["mode"], "strategy": rules["strategy"],
@@ -762,11 +794,12 @@ def run_tick(conn=None, *, force: bool = False, ignore_market_hours: bool = Fals
             eff_stop_loss = round(abs(rules["stop_loss_pct"]) * vol_mult, 2)
             trail_pct = round(abs(rules["trailing_stop_pct"]) * vol_mult, 2) if rules["trailing_stop_pct"] > 0 else 0.0
             trailing_hit = False
+            arm_gain = 0.008 if rules["strategy"] == "hayek_velocity_1m" else 0.015
             if trail_pct > 0 and peak_price > 0 and cur_price > 0:
-                if pos_side == "long" and peak_price > entry_price * 1.015:
+                if pos_side == "long" and peak_price > entry_price * (1.0 + arm_gain):
                     drawdown = ((peak_price - cur_price) / peak_price) * 100.0
                     trailing_hit = drawdown >= trail_pct
-                elif pos_side == "short" and peak_price < entry_price * 0.985:
+                elif pos_side == "short" and peak_price < entry_price * (1.0 - arm_gain):
                     bounce = ((cur_price - peak_price) / peak_price) * 100.0
                     trailing_hit = bounce >= trail_pct
 
@@ -782,6 +815,8 @@ def run_tick(conn=None, *, force: bool = False, ignore_market_hours: bool = Fals
                 exit_reason = "End-of-Day flat (closing intraday position before 4:00 PM ET bell)"
             elif plpc <= -eff_stop_loss:
                 exit_reason = f"Stop-Loss hit ({plpc:.2f}% <= -{eff_stop_loss:.1f}%)"
+            elif rules["per_trade_profit_usd"] > 0 and float(pos.get("unrealized_pl") or 0.0) >= rules["per_trade_profit_usd"]:
+                exit_reason = f"Dollar Harvest hit (+${float(pos.get('unrealized_pl') or 0.0):.2f} >= +${rules['per_trade_profit_usd']:.2f} — divest & roll)"
             elif plpc >= abs(rules["take_profit_pct"]):
                 exit_reason = f"Take-Profit target hit ({plpc:+.2f}% >= +{rules['take_profit_pct']:.1f}%)"
             elif trailing_hit:
@@ -1030,7 +1065,7 @@ def start_fast_trader_thread() -> None:
                     run_tick()
             except Exception as exc:
                 log.warning("Fast intraday trader tick error: %s", exc)
-            time.sleep(max(15, int(poll_s)))
+            time.sleep(max(5, int(poll_s)))
 
     threading.Thread(target=_loop, name="eg-fast-trader", daemon=True).start()
 

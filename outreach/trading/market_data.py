@@ -24,7 +24,7 @@ _UA = (
     "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 )
 
-SHORT_TERM_STRATEGIES = frozenset({"hayek_price_discovery", "intraday_scalp_both", "orb_breakout", "vwap_reversion"})
+SHORT_TERM_STRATEGIES = frozenset({"hayek_velocity_1m", "hayek_price_discovery", "intraday_scalp_both", "orb_breakout", "vwap_reversion"})
 LONG_TERM_STRATEGIES = frozenset({"momentum_sma", "mean_reversion_rsi", "dividend_dca"})
 
 
@@ -68,7 +68,7 @@ def _fetch_yahoo_intraday_bars(client: httpx.Client, symbol: str, interval: str 
         try:
             r = client.get(
                 f"https://{host}/v8/finance/chart/{symbol}",
-                params={"range": "5d", "interval": interval},
+                params={"range": "1d" if interval == "1m" else "5d", "interval": interval},
                 headers={"User-Agent": _UA, "Accept": "application/json"},
                 timeout=10.0,
             )
@@ -118,7 +118,7 @@ def fetch_intraday_bars(
         tf = "1Min" if interval == "1m" else "5Min"
         bars = _fetch_alpaca_intraday_bars(cli, sym, timeframe=tf)
         if len(bars) >= 15:
-            return bars, "alpaca_5m"
+            return bars, f"alpaca_{interval}"
         bars = _fetch_yahoo_intraday_bars(cli, sym, interval=interval)
         if len(bars) >= 15:
             return bars, f"yahoo_{interval}"
@@ -473,7 +473,85 @@ def evaluate_intraday_signal(
     signal = "HOLD"
     reason = f"VWAP ${vwap_val:.2f} (z={zscore:+.1f}) · RVOL {rvol:.1f}x · RSI7 {r7:.0f} · Score {score:+d}"
 
-    if strat == "hayek_price_discovery":
+    if strat == "hayek_velocity_1m":
+        # High-Velocity 1-Minute Hayekian Sequential Burst Model (Long-Only rapid turnover):
+        # Detects immediate 1m benchmark-relative upward price dispersion, persistent
+        # directional Efficiency Ratio, buyer-dominated order flow, and volume surge,
+        # and emits immediate SELL the moment 1m velocity/flow decays so capital rotates fast.
+        sym_ret_6m = _window_ret(closes, 6)
+        sym_ret_3m = _window_ret(closes, 3)
+        alpha_short = sym_ret_6m - float(bench_ret_short or 0.0)
+        eff = _efficiency_ratio(closes, 8)
+        flow = _signed_order_flow(bars, 6)
+        v_accel = _volume_accel(bars, 3, 18)
+        clean_pd = _anti_spike_ok(bars, 8)
+        vel_pct_min = round(sym_ret_3m / 3.0, 3)
+        two_red_fade = len(closes) >= 3 and closes[-1] < closes[-2] and closes[-2] < closes[-3]
+
+        h_score = 0
+        if alpha_short >= 0.80:
+            h_score += 36
+        elif alpha_short >= 0.35:
+            h_score += 24
+        elif alpha_short >= 0.15:
+            h_score += 12
+        elif alpha_short <= -0.35:
+            h_score -= 30
+        elif alpha_short <= -0.15:
+            h_score -= 16
+
+        if eff >= 0.50:
+            h_score += 22 if alpha_short > 0 else -18
+        elif eff >= 0.35:
+            h_score += 12 if alpha_short > 0 else -10
+
+        if flow >= 0.30:
+            h_score += 24
+        elif flow >= 0.14:
+            h_score += 15
+        elif flow <= -0.20:
+            h_score -= 26
+        elif flow <= -0.08:
+            h_score -= 14
+
+        if v_accel >= 1.8 and alpha_short > 0:
+            h_score += 16
+        elif v_accel >= 1.25 and alpha_short > 0:
+            h_score += 10
+
+        intel_adj = max(-25, min(25, int(round(int(intel_score or 0) * 0.65))))
+        if squeeze_fuel and flow >= 0.12 and alpha_short > 0.15:
+            intel_adj = min(30, intel_adj + 8)
+        h_score += intel_adj
+
+        if not clean_pd:
+            h_score = int(h_score * 0.5)
+        score = max(-100, min(100, h_score))
+
+        severe_bear_catalyst = int(intel_score or 0) <= -24
+        intel_tag = f" · Intel {intel_score:+d}" if intel_score else ""
+        bull_struct = (e9 >= e21) or (sym_ret_3m >= 0.35) or (int(intel_score or 0) >= 14)
+
+        if score >= 60 and eff >= 0.40 and flow >= 0.14 and alpha_short >= 0.25 and bull_struct and clean_pd and not severe_bear_catalyst:
+            signal = "BUY"
+            reason = (
+                f"HAYEK 1M BURST (Score {score:+d}): α6m {alpha_short:+.2f}%, Vel {vel_pct_min:+.2f}%/m, "
+                f"Eff {eff:.2f}, Flow {flow:+.2f}, VolAccel {v_accel:.1f}x{intel_tag}."
+            )
+        elif (flow <= -0.12 and alpha_short <= -0.10) or (two_red_fade and flow <= 0.0) or score <= -35:
+            signal = "SELL"
+            reason = (
+                f"HAYEK 1M VELOCITY DECAY (Score {score:+d}): α6m {alpha_short:+.2f}%, "
+                f"Flow {flow:+.2f}, Vel {vel_pct_min:+.2f}%/m — divest & rotate."
+            )
+        else:
+            veto_tag = " [distress-veto]" if severe_bear_catalyst else ""
+            distort_tag = " [spike-filtered]" if not clean_pd else ""
+            reason = (
+                f"Hayek 1m α6m {alpha_short:+.2f}% · Vel {vel_pct_min:+.2f}%/m · Eff {eff:.2f} · "
+                f"Flow {flow:+.2f} · VolAccel {v_accel:.1f}x{intel_tag} · Score {score:+d}{distort_tag}{veto_tag}"
+            )
+    elif strat == "hayek_price_discovery":
         # Friedrich Hayek Price-Discovery Model:
         # Strips out top-down market/macro drift via benchmark-relative dispersion (alpha),
         # filters noise via Efficiency Ratio, confirms genuine local knowledge via

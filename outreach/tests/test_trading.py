@@ -806,5 +806,123 @@ class TradingTestCase(unittest.TestCase):
         self.assertIn(b"Mandatory Trade Thesis", r_html.data)
 
 
+    def test_v27_high_velocity_1m_long_only_small_cap_rollover_and_full_100_pullout(self) -> None:
+        from sequencer.mailer import SendResult
+        from trading import broker, engine, market_data, screener, store as trading_store
+        from webui.app import app
+
+        # 1. Clean defaults check: High-Velocity 1m Long-Only Small-Cap Sequential & full $100 pull-out
+        for k in list(os.environ.keys()):
+            if k.startswith("TRADING_"):
+                os.environ.pop(k, None)
+        d_rules = engine.active_rules()
+        self.assertEqual(d_rules["strategy"], "hayek_velocity_1m")
+        self.assertEqual(d_rules["bar_interval"], "1m")
+        self.assertFalse(d_rules["allow_short"])
+        self.assertTrue(d_rules["small_cap_focus"])
+        self.assertEqual(d_rules["max_positions"], 1)
+        self.assertGreaterEqual(d_rules["max_daily_orders"], 500)
+        self.assertEqual(d_rules["position_size_pct"], 99.0)
+        self.assertEqual(d_rules["poll_seconds"], 15)
+        self.assertEqual(d_rules["target_reset_base_usd"], 0.0)
+        self.assertEqual(d_rules["target_action"], "flatten_withdraw_stop")
+
+        # 2. Small-cap long-only screener ranks fast sub-$25 small-cap gainers first & skips losers
+        yh_payload = {
+            "finance": {
+                "result": [{
+                    "quotes": [
+                        {"symbol": "BIGC", "shortName": "Expensive MegaCap", "regularMarketPrice": 420.0, "regularMarketChangePercent": 5.0, "regularMarketVolume": 2000000},
+                        {"symbol": "TINY", "shortName": "Small Cap Shipper", "regularMarketPrice": 6.50, "regularMarketChangePercent": 8.0, "regularMarketVolume": 1500000},
+                        {"symbol": "DUMP", "shortName": "Falling Knife", "regularMarketPrice": 4.20, "regularMarketChangePercent": -18.0, "regularMarketVolume": 3000000},
+                    ]
+                }]
+            }
+        }
+        mock_y = MagicMock(status_code=200)
+        mock_y.json.return_value = yh_payload
+        with patch("trading.screener._fetch_alpaca_movers", return_value=[]),              patch("httpx.Client.get", return_value=mock_y):
+            movers = screener.discover_market_movers(limit=10, include_leveraged=False, long_only=True, small_cap_focus=True)
+        self.assertEqual(movers[0]["symbol"], "TINY")
+
+        # 3. 1-Min Hayek Velocity Burst -> BUY; velocity fade -> immediate SELL (never SHORT)
+        burst = [{"o": 5.00, "h": 5.02, "l": 4.98, "c": 5.00, "v": 80000.0} for _ in range(20)]
+        px = 5.00
+        for i in range(6):
+            px += 0.06
+            burst.append({"o": px - 0.05, "h": px + 0.01, "l": px - 0.05, "c": round(px, 3), "v": 260000.0})
+        sig_buy = market_data.evaluate_intraday_signal(burst, strategy="hayek_velocity_1m", allow_short=False)
+        self.assertEqual(sig_buy["signal"], "BUY")
+        self.assertIn("HAYEK 1M BURST", sig_buy["reason"])
+
+        fade = list(burst)
+        for drop in (px - 0.05, px - 0.12, px - 0.20):
+            fade.append({"o": drop + 0.06, "h": drop + 0.07, "l": drop - 0.01, "c": round(drop, 3), "v": 220000.0})
+        sig_sell = market_data.evaluate_intraday_signal(fade, strategy="hayek_velocity_1m", allow_short=False)
+        self.assertEqual(sig_sell["signal"], "SELL")
+        self.assertIn("VELOCITY DECAY", sig_sell["reason"])
+
+        # 4. Same-tick sequential rollover: Dollar Harvest (+$1.00) divests SMCP and rolls 99% straight into FAST!
+        os.environ["TRADING_MODE"] = "sim"
+        os.environ["TRADING_STRATEGY"] = "hayek_velocity_1m"
+        os.environ["TRADING_DISCOVER_MOVERS"] = "0"
+        os.environ["TRADING_USE_LIVE_INTEL"] = "0"
+        os.environ["TRADING_ALLOW_SHORT"] = "0"
+        os.environ["TRADING_PER_TRADE_PROFIT_USD"] = "1.0"
+        os.environ["TRADING_FLATTEN_EOD"] = "0"
+        os.environ["TRADING_AUTOPILOT_ENABLED"] = "1"
+
+        conn = trading_store.connect()
+        try:
+            trading_store.sim_reset(conn, 2.0)
+            trading_store.upsert_watchlist_symbol(conn, "SMCP", "Small Cap A")
+            trading_store.upsert_watchlist_symbol(conn, "FAST", "Small Cap B")
+            trading_store.sim_buy(conn, "SMCP", 2.0, 2.0)  # 1 share @ $2.00
+            # SMCP rises to $3.05 (+$1.05 unrealized P&L >= $1.00 dollar harvest!)
+            trading_store.update_watchlist_quote(
+                conn, "SMCP", last_price=3.05, change_pct=52.5, sma20=2.5, sma50=2.2,
+                rsi14=68.0, signal="HOLD", reason="Popped +$1", conviction=40,
+            )
+            trading_store.update_watchlist_quote(
+                conn, "FAST", last_price=4.00, change_pct=9.0, sma20=3.8, sma50=3.6,
+                rsi14=60.0, signal="BUY", reason="Hayek 1m burst", rvol=2.8, atr_pct=1.6, conviction=88,
+            )
+            with patch("trading.engine.scan_watchlist", return_value={"scanned": 2, "buys": 1, "shorts": 0, "sells": 0, "errors": 0, "movers_discovered": 0, "items": []}):
+                tick = engine.run_tick(conn, force=True, ignore_market_hours=True)
+            self.assertTrue(any("Dollar Harvest hit" in o for o in tick["order_list"]))
+            self.assertTrue(any("BUY FAST" in o for o in tick["order_list"]))
+            held = broker.list_positions(conn, mode="sim")
+            self.assertEqual([p["symbol"] for p in held], ["FAST"])
+            self.assertGreaterEqual(held[0]["market_value"], 3.0)  # Rolled full ~$3.02 straight into FAST!
+
+            # 5. Hard $100 Stop & Full Pull-Out: equity hits $102 -> pulls ALL $102 to Vault ($0.00 cash left) & STOPS Autopilot!
+            trading_store.sim_reset(conn, 1.0)
+            trading_store.sim_buy(conn, "FAST", 1.0, 1.0)
+            bars_102 = [{"o": 102.0, "h": 102.5, "l": 101.5, "c": 102.0, "v": 200000.0} for _ in range(30)]
+            bars_spy = [{"o": 500.0, "h": 500.2, "l": 499.8, "c": 500.0, "v": 100000.0} for _ in range(30)]
+            os.environ["TRADING_AUTOPILOT_ENABLED"] = "1"
+            os.environ["TRADING_TARGET_ACTION"] = "flatten_withdraw_stop"
+            os.environ["TRADING_TARGET_RESET_BASE_USD"] = "0.0"
+
+            def _fake_1m(sym, interval="1m", client=None):
+                return (bars_102, "yahoo_1m") if sym == "FAST" else (bars_spy, "yahoo_1m")
+
+            with patch("trading.market_data.fetch_intraday_bars", side_effect=_fake_1m),                  patch("sequencer.mailer.send_email", return_value=SendResult(status="sent")):
+                t_hit = engine.run_tick(conn, force=True, ignore_market_hours=True)
+            self.assertTrue(t_hit.get("target_hit"))
+            self.assertTrue(t_hit["sweep"]["autopilot_stopped"])
+            self.assertAlmostEqual(t_hit["sweep"]["swept_usd"], 102.0, places=2)
+            self.assertAlmostEqual(broker.get_account(conn, mode="sim")["cash"], 0.0, places=2)
+            self.assertFalse(engine.active_rules()["enabled"])
+        finally:
+            conn.close()
+
+        client = app.test_client()
+        r_html = client.get("/trading")
+        self.assertEqual(r_html.status_code, 200)
+        self.assertIn(b"Hayekian 1-Min High-Velocity Sequential", r_html.data)
+        self.assertIn(b"Apply High-Velocity $1", r_html.data)
+
+
 if __name__ == "__main__":
     unittest.main()

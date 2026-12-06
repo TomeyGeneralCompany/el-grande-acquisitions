@@ -767,18 +767,18 @@ def target_hit_today(conn: sqlite3.Connection, *, mode: str) -> bool:
     today = _now()[:10]
     row = conn.execute(
         """SELECT COUNT(*) AS cnt FROM trading_profit_sweeps
-           WHERE mode = ? AND action = 'flatten_sweep_pause' AND substr(created_at, 1, 10) = ?""",
+           WHERE mode = ? AND action IN ('flatten_sweep_pause', 'flatten_withdraw_stop') AND substr(created_at, 1, 10) = ?""",
         (str(mode or "sim"), today),
     ).fetchone()
     return bool(row and int(row["cnt"]) > 0)
 
 
-def sim_withdraw_to_base(conn: sqlite3.Connection, retain_base_usd: float = 1.0) -> float:
-    """Withdraw simulator cash above retain_base_usd into the Swept Profit Vault."""
+def sim_withdraw_to_base(conn: sqlite3.Connection, retain_base_usd: float = 0.0) -> float:
+    """Withdraw simulator cash above retain_base_usd (0.0 = pull 100% out!) into the Swept Profit Vault."""
     ensure_tables(conn)
     row = conn.execute("SELECT cash FROM trading_sim_state WHERE id = 1").fetchone()
     cash = float(row["cash"]) if row else 0.0
-    base = max(1.0, float(retain_base_usd))
+    base = max(0.0, float(retain_base_usd))
     swept = round(max(0.0, cash - base), 2)
     new_cash = round(min(cash, base), 2)
     ts = _now()
