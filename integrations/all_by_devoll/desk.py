@@ -926,11 +926,40 @@ def render_ticket(ticket_id, notice=""):
         return shop_ui.ticket_page(ticket, con, amounts, running, notice=notice)
 
 
+
+def _load_cloud_buddy_js():
+    try:
+        from webui.cloud_buddy import CLOUD_BUDDY_JS as _js
+        if _js:
+            return _js
+    except Exception:
+        pass
+    for candidate in (
+        Path(__file__).resolve().parents[2] / "outreach" / "webui" / "cloud_buddy.py",
+        Path("/opt/el-grande/outreach/webui/cloud_buddy.py"),
+        Path("/opt/el-grande-chromeos/outreach/webui/cloud_buddy.py"),
+    ):
+        if candidate.is_file():
+            import importlib.util
+            spec = importlib.util.spec_from_file_location("_eg_cloud_buddy", str(candidate))
+            if spec and spec.loader:
+                mod = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(mod)
+                return getattr(mod, "CLOUD_BUDDY_JS", "")
+    return ""
+
+
+def _inject_cloud_buddy_desk(content):
+    if not content or "/cloud-buddy.js" in content:
+        return content
+    return re.sub(r"</body>", '<script src="/cloud-buddy.js" defer></script>\n</body>', content, count=1, flags=re.IGNORECASE)
+
+
 class Handler(BaseHTTPRequestHandler):
     def response_headers(self,code=200,typ="text/html; charset=utf-8",csp=None):
         self.send_response(code);self.send_header("Content-Type",typ)
         self.send_header("Cache-Control","no-store");self.send_header("X-Content-Type-Options","nosniff")
-        self.send_header("Content-Security-Policy",csp or "default-src 'none'; img-src 'self'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'")
+        self.send_header("Content-Security-Policy",csp or "default-src 'none'; img-src 'self'; style-src 'unsafe-inline'; script-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'")
         self.send_header("X-Frame-Options","DENY");self.end_headers()
     def _client_ip(self):
         return (self.client_address[0] if self.client_address else "") or ""
@@ -1005,33 +1034,39 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Cache-Control","no-store");self.end_headers();return False
         return True
     def response_text(self,content,code=200,typ="text/html; charset=utf-8"):
+        req_path = urlsplit(getattr(self, "path", "/") or "/").path
+        if code == 200 and typ.startswith("text/html") and not req_path.startswith("/approve/"):
+            content = _inject_cloud_buddy_desk(content)
         self.response_headers(code,typ);self.wfile.write(content.encode("utf-8"))
     def _render_setup(self,settings,error="",notice="",code=200):
         nonce=secrets.token_urlsafe(16)
         page=setup_wizard.page(settings,error=error,notice=notice,nonce=nonce)
         csp=("default-src 'none'; img-src 'self'; style-src 'unsafe-inline'; "
-             "script-src 'nonce-"+nonce+"'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'")
+             "script-src 'nonce-"+nonce+"' 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'")
         self.response_headers(code,"text/html; charset=utf-8",csp=csp)
-        self.wfile.write(page.encode("utf-8"))
+        self.wfile.write(_inject_cloud_buddy_desk(page).encode("utf-8"))
     def _render_templates(self,settings,*,edit_id="",clone_id="",status="",error="",code=200):
         nonce=secrets.token_urlsafe(16)
         page=email_templates.render_page(
             settings,edit_id=edit_id,clone_id=clone_id,status=status,error=error,nonce=nonce)
         csp=("default-src 'none'; img-src 'self'; style-src 'unsafe-inline'; "
-             "script-src 'nonce-"+nonce+"'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'")
+             "script-src 'nonce-"+nonce+"' 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'")
         self.response_headers(code,"text/html; charset=utf-8",csp=csp)
-        self.wfile.write(page.encode("utf-8"))
+        self.wfile.write(_inject_cloud_buddy_desk(page).encode("utf-8"))
     def _render_pos_html(self,page_html,nonce,code=200):
         csp=("default-src 'none'; img-src 'self'; style-src 'unsafe-inline'; "
-             "script-src 'nonce-"+nonce+"'; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'")
+             "script-src 'nonce-"+nonce+"' 'self'; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'")
         self.response_headers(code,"text/html; charset=utf-8",csp=csp)
+        req_path = urlsplit(getattr(self, "path", "/") or "/").path
+        if code == 200 and "/receipt" not in req_path:
+            page_html = _inject_cloud_buddy_desk(page_html)
         self.wfile.write(page_html.encode("utf-8"))
     def _json_response(self,payload,code=200):
         self.response_headers(code,"application/json; charset=utf-8")
         self.wfile.write(json.dumps(payload).encode("utf-8"))
     def _license_guard_check(self, path, method="GET"):
         """Enforce embedded scripture integrity and hardware-locked licensing on every request."""
-        if path in ("/brand/tomey.png", "/brand/devoll.png", "/brand/custom-logo.png"):
+        if path in ("/brand/tomey.png", "/brand/devoll.png", "/brand/custom-logo.png", "/cloud-buddy.js"):
             return None
         inc_id = ""
         if DB.exists():
@@ -1083,6 +1118,13 @@ class Handler(BaseHTTPRequestHandler):
                 return self.response_text("Custom logo not set",404,"text/plain")
             self.response_headers(200,"image/png")
             self.wfile.write(logo.read_bytes())
+            return
+        if path=="/cloud-buddy.js":
+            js=_load_cloud_buddy_js()
+            if not js:
+                return self.response_text("",404,"text/plain")
+            self.response_headers(200,"application/javascript; charset=utf-8")
+            self.wfile.write(js.encode("utf-8"))
             return
         if path=="/":
             if office_settings.needs_setup():
@@ -1282,11 +1324,11 @@ class Handler(BaseHTTPRequestHandler):
             nonce=secrets.token_urlsafe(24)
             page=bank_connect.connection_page(token,nonce)
             csp=("default-src 'none'; style-src 'unsafe-inline'; "
-                 "script-src 'nonce-"+nonce+"' https://cdn.plaid.com https://*.plaid.com; "
+                 "script-src 'nonce-"+nonce+"' 'self' https://cdn.plaid.com https://*.plaid.com; "
                  "connect-src 'self' https://*.plaid.com; frame-src https://*.plaid.com; "
                  "form-action 'self'; base-uri 'none'; frame-ancestors 'none'")
             self.response_headers(csp=csp)
-            self.wfile.write(page.encode("utf-8"))
+            self.wfile.write(_inject_cloud_buddy_desk(page).encode("utf-8"))
             return
         if path=="/settings":
             return self.response_text(office_settings.page(office_settings.existing(),

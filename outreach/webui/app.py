@@ -31,6 +31,7 @@ from webui.dialer import bp as dialer_bp                                # noqa: 
 from webui.outreach_api import bp as outreach_api_bp                    # noqa: E402
 from webui.prospects import bp as prospects_bp                          # noqa: E402
 from webui.theme import EL_GRANDE_CSS                                   # noqa: E402
+from webui.cloud_buddy import CLOUD_BUDDY_JS, inject_cloud_buddy        # noqa: E402
 
 app = Flask(__name__)
 app.register_blueprint(outreach_api_bp)
@@ -154,6 +155,25 @@ def _launch(cmd: list[str], label: str, kind: str = "job"):
 @app.route("/el-grande-theme.css")
 def theme_css():
     return Response(EL_GRANDE_CSS, mimetype="text/css")
+
+
+@app.route("/cloud-buddy.js")
+def cloud_buddy_js():
+    return Response(CLOUD_BUDDY_JS, mimetype="application/javascript; charset=utf-8")
+
+
+@app.after_request
+def _inject_cloud_buddy_html(resp):
+    if resp.status_code == 200 and (resp.mimetype or "").lower() == "text/html":
+        try:
+            resp.direct_passthrough = False
+            body = resp.get_data(as_text=True)
+            patched = inject_cloud_buddy(body)
+            if patched != body:
+                resp.set_data(patched)
+        except Exception:
+            pass
+    return resp
 
 
 @app.route("/brand/logo.png")
