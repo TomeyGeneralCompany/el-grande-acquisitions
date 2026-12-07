@@ -26,7 +26,7 @@ import threading
 import time
 import webbrowser
 
-APP_VERSION = "0.30.0"
+APP_VERSION = "0.30.1"
 DESK_URL = "http://127.0.0.1:8765"
 
 
@@ -306,6 +306,12 @@ def _run_control_window(stop_event: threading.Event, log: logging.Logger) -> boo
         win,
         text="Open Stock Trader",
         command=lambda: webbrowser.open("http://127.0.0.1:5050/trading"),
+        **btn_style,
+    ).pack(pady=5)
+    tk.Button(
+        win,
+        text="Open Command Center",
+        command=lambda: webbrowser.open("http://127.0.0.1:5050/command"),
         **btn_style,
     ).pack(pady=5)
 

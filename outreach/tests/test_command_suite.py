@@ -208,6 +208,13 @@ class CommandSuiteTestCase(unittest.TestCase):
         self.assertEqual(r_save.status_code, 200)
         self.assertEqual(os.environ.get("CMD_DISTRESSED_COUNTIES"), "Manistee County, Grand Traverse County")
 
+        # --- 8. Verify automatic_sender._run_command_pass executes cleanly with _run_lock ---
+        import automatic_sender
+        os.environ["CMD_AUTOPILOT_ENABLED"] = "1"
+        with patch.object(cmd_ops, "run_command_tick", return_value={"ok": True}) as mock_tick:
+            automatic_sender._run_command_pass()
+            self.assertEqual(mock_tick.call_count, 1)
+
 
 if __name__ == "__main__":
     unittest.main()

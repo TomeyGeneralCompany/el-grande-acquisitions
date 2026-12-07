@@ -1064,6 +1064,13 @@ def start_fast_trader_thread() -> None:
         while True:
             poll_s = 60
             try:
+                try:
+                    import office_settings  # type: ignore
+                    for _k, _v in office_settings.existing().items():
+                        if _k.startswith(("TRADING_", "ALPACA_")) and _v is not None:
+                            os.environ[_k] = str(_v)
+                except Exception:
+                    pass
                 rules = active_rules()
                 poll_s = rules["poll_seconds"]
                 if rules["enabled"] and broker.is_market_open(rules["mode"]):

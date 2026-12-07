@@ -307,15 +307,16 @@ def _run_command_pass() -> None:
     if os.environ.get("CMD_AUTOPILOT_ENABLED", "0").strip() != "1":
         return
     cmd_lock = OUTLEAD_HOME / "command-autopilot.lock"
-    try:
-        with ProcessLock(cmd_lock):
+    with _run_lock(cmd_lock) as locked:
+        if not locked:
+            log.info("Another command autopilot pass is already running; skipping overlap.")
+            return
+        try:
             from command import ops as cmd_ops
             res = cmd_ops.run_command_tick(force=False)
             log.info("Command Center autopilot pass complete: %s", res)
-    except LockHeldError:
-        log.info("Another command autopilot pass is already running; skipping overlap.")
-    except Exception:
-        log.exception("Command Center autopilot pass failed unexpectedly")
+        except Exception:
+            log.exception("Command Center autopilot pass failed unexpectedly")
 
 
 def main() -> int:

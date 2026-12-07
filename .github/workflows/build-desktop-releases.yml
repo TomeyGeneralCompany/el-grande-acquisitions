@@ -15,7 +15,7 @@ permissions:
   contents: write
 
 env:
-  APP_VERSION: "0.30.0"
+  APP_VERSION: "0.30.1"
 
 jobs:
   build-windows:
@@ -135,19 +135,19 @@ jobs:
           cd release-assets
           sha256sum * > SHA256SUMS.txt
           ls -lh
-      - name: Publish unified GitHub Release v0.30.0
+      - name: Publish unified GitHub Release v0.30.1
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v0.30.0
-          name: El Grande Acquisitions v0.30.0 — Full Autonomous Acquisitions & Holding-Company Suite
+          tag_name: v0.30.1
+          name: El Grande Acquisitions v0.30.1 — Full Autonomous Acquisitions & Holding-Company Suite
           body: |
-            Personal **El Grande Acquisitions v0.30.0** by **Tomey General Company LLC** — includes 24/7 Business & Real Estate Seller-Financing Acquisitions Suite PLUS the upgraded **Hayekian Price-Discovery 2-Way Intraday Stock Trader** (live SEC EDGAR 8-K filings, real-time news catalysts, Nasdaq short-interest & sector fundamentals, live ^VIX/Oil/NatGas/Gold/10Y/DXY/BTC cross-asset macro regime, 5-day real-data historical backtester, benchmark-relative dispersion, Efficiency Ratio noise filter, order-flow imbalance, automatic `$100` target auto-flatten & Profit Vault sweep, plus VWAP/EMA/MACD/ORB scalping, LONG & SHORT selling, market-wide mover & ADR screener, 2×/3× leveraged/inverse ETFs, `$1 → $100` % equity compounding, trailing stops, fast 60s intraday loop, and long-term daily strategies).
+            Personal **El Grande Acquisitions v0.30.1** by **Tomey General Company LLC** — includes 24/7 Business & Real Estate Seller-Financing Acquisitions Suite PLUS the upgraded **Hayekian Price-Discovery 2-Way Intraday Stock Trader** (live SEC EDGAR 8-K filings, real-time news catalysts, Nasdaq short-interest & sector fundamentals, live ^VIX/Oil/NatGas/Gold/10Y/DXY/BTC cross-asset macro regime, 5-day real-data historical backtester, benchmark-relative dispersion, Efficiency Ratio noise filter, order-flow imbalance, automatic `$100` target auto-flatten & Profit Vault sweep, plus VWAP/EMA/MACD/ORB scalping, LONG & SHORT selling, market-wide mover & ADR screener, 2×/3× leveraged/inverse ETFs, `$1 → $100` % equity compounding, trailing stops, fast 60s intraday loop, and long-term daily strategies).
 
             ### Downloads
-            - **Windows 10/11 (One-Click Installer):** `El-Grande-Windows-v0.30.0-Setup.exe` *(or `El-Grande-Windows-v0.30.0-Portable.zip` for USB/portable)*
-            - **macOS (Apple Silicon / Mac):** `El-Grande-macOS-v0.30.0.dmg` *(open DMG → drag **El Grande** to Applications)*
-            - **ChromeOS (Intel & ARM Chromebooks):** `El-Grande-ChromeOS-v0.30.0.deb` *(enable Linux in ChromeOS Settings → double-click `.deb` in Files → "Install with Linux")*
-            - **Linux / Zorin OS / Ubuntu / Debian:** `el-grande_0.30.0_all.deb`
+            - **Windows 10/11 (One-Click Installer):** `El-Grande-Windows-v0.30.1-Setup.exe` *(or `El-Grande-Windows-v0.30.1-Portable.zip` for USB/portable)*
+            - **macOS (Apple Silicon / Mac):** `El-Grande-macOS-v0.30.1.dmg` *(open DMG → drag **El Grande** to Applications)*
+            - **ChromeOS (Intel & ARM Chromebooks):** `El-Grande-ChromeOS-v0.30.1.deb` *(enable Linux in ChromeOS Settings → double-click `.deb` in Files → "Install with Linux")*
+            - **Linux / Zorin OS / Ubuntu / Debian:** `el-grande_0.30.1_all.deb`
             - **Android Phone APK:** See [el-grande-android releases](https://github.com/TomeyGeneralCompany/el-grande-android/releases/latest)
 
             *(For local Qwen3 AI on Windows/macOS/ChromeOS/Linux, install [Ollama](https://ollama.com) once and run `ollama pull qwen3:4b`.)*
