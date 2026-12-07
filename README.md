@@ -23,3 +23,22 @@ All shop operations, prospecting, email outreach, and live Power Dialer modules 
 ## License
 
 El Grande is proprietary to Tomey General Company, LLC. See the [copyright notice](LICENSE).
+
+## Grants & Loans (Acquisitions edition)
+
+Open **Acquisitions → Grants & Loans**. Screen sources by purpose and project geography,
+then enter estimated deal cost, value, cash down, seller financing, collateral after
+liens, revenue, time in business, and credit as needed. Optional lender-quoted
+minimums are checked separately. A seller note reduces the remaining funding
+need; it does not count as cash equity in this screen.
+
+The built-in directory covers SBA, USDA, Michigan and Manistee programs. For
+a live federal grant search, pick a public topic and select **Search live federal
+grants**. Grants.gov receives only the topic and paging details; federal result
+cards link to the official announcement and show published applicant rules and
+cost sharing when provided. State and local program entries are a directory,
+not a live feed of open application windows or lender quotes.
+
+The form is local and clears when reopened. Nothing checks credit or applies
+for funding. Results describe potential program fit and missing requirements,
+not underwriting approval.
