@@ -437,6 +437,7 @@ def _render_acquisitions_page(stage_filter: str = "", filter_mode: str = "") -> 
     <button type="button" class="secondary" onclick="runAction('/api/acquisitions/multichannel','Running Twilio SMS & broker contact-form outreach…')">Run SMS &amp; Forms</button>
     <button type="button" class="secondary" onclick="runAction('/api/acquisitions/digest','Sending Daily Executive Brief…')">Send Daily Brief Now</button>
     <a class="btn secondary" href="/acquisitions/buyer-profile.pdf" style="background:#000;border:1px solid #00c4bf;color:#00c4bf">Buyer Profile PDF</a>
+    <a class="btn secondary" href="/acquisitions/funding">Grants &amp; Loans</a>
   </div>
 </section>
 
