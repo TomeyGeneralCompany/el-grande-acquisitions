@@ -26,6 +26,7 @@ from sequencer import mailer                                            # noqa: 
 from storage import campaigns, store                                    # noqa: E402
 from webui.acquisitions_ui import bp as acquisitions_bp                 # noqa: E402
 from webui.funding_ui import bp as funding_bp                             # noqa: E402
+from webui.pickup_ui import bp as pickup_bp                             # noqa: E402
 from webui.trading_ui import bp as trading_bp                           # noqa: E402
 from webui.command_ui import bp as command_bp                           # noqa: E402
 from webui.dialer import bp as dialer_bp                                # noqa: E402
@@ -40,6 +41,7 @@ app.register_blueprint(prospects_bp)
 app.register_blueprint(dialer_bp)
 app.register_blueprint(acquisitions_bp)
 app.register_blueprint(funding_bp)
+app.register_blueprint(pickup_bp)
 app.register_blueprint(trading_bp)
 app.register_blueprint(command_bp)
 
@@ -614,5 +616,7 @@ if __name__ == "__main__":
         _trading_engine.start_fast_trader_thread()
     except Exception:
         pass
+    from acquisitions import pickups
+    pickups.start_background()
     port = int(os.environ.get("PORT", "5050"))
     app.run(host="127.0.0.1", port=port, threaded=True)

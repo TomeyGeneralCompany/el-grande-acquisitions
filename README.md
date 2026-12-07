@@ -42,3 +42,20 @@ not a live feed of open application windows or lender quotes.
 The form is local and clears when reopened. Nothing checks credit or applies
 for funding. Results describe potential program fit and missing requirements,
 not underwriting approval.
+
+## Scrap & Cleanouts (Acquisitions edition)
+
+Open **Acquisitions → Scrap & Cleanouts**. The queue accepts direct Craigslist
+and Facebook Marketplace listing links, or your own notes. Filter leads and
+track verification, claims you make yourself, and proceeds/costs. Estimates are
+not provided until you enter the numbers.
+
+For a continuously refreshed queue on Linux, save the provided Manistee-area
+Craigslist searches in Craigslist and enable native email alerts. Create the
+`ElGrande-Scrap` label/folder in the mailbox already configured in El Grande,
+route only these alerts there, and enable the scanner from the queue. The app
+uses read-only IMAP and checks just that folder every five minutes while it
+runs. The initial scan reads at most 40 alerts from the last seven days; later
+scans resume from the last message. The queue retains direct listing links,
+not alert bodies. Facebook links can be added manually or placed in that same
+folder. No marketplace scraping, login, posting, claims, or messages.
